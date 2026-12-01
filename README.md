@@ -1,3 +1,11 @@
+# remoteX6100ctl
+
+This fork adapts [SP2EMW's remoteG90ctl](https://github.com/SP2EMW/remoteG90ctl) for the Xiegu X6100. The [X6100 receive-only branch](https://github.com/lucasmcoleman/remoteX6100ctl/tree/feat/x6100-receive) has the implementation and setup guide. It has been tested with a simulator. Validation on a physical X6100 is pending.
+
+The original G90 README follows.
+
+---
+
 <img src="docs/assets/logo.svg" alt="" width="96" align="right">
 
 # remoteG90ctl
