@@ -170,6 +170,23 @@ ALLOWLIST: tuple[AllowedCommand, ...] = (
 # G90 (firmware 1.81) both when read and when written.
 
 
+# Documented X6100 receive controls. See docs/x6100.md for protocol sources.
+X6100_ALLOWLIST = (
+    AllowedCommand(Command.READ_FREQUENCY, None, range(0, 1), changes_radio_state=False),
+    AllowedCommand(
+        Command.SET_FREQUENCY,
+        None,
+        range(FREQUENCY_BYTES, FREQUENCY_BYTES + 1),
+        changes_radio_state=True,
+    ),
+    AllowedCommand(Command.READ_MODE, None, range(0, 1), changes_radio_state=False),
+    AllowedCommand(Command.SET_MODE, None, range(1, 3), changes_radio_state=True),
+    AllowedCommand(Command.DATA_MODE, 0x00, range(1, 2), changes_radio_state=False),
+    AllowedCommand(Command.DATA_MODE, 0x00, range(4, 5), changes_radio_state=True),
+    AllowedCommand(Command.READ_METER, S_METER_SUBCOMMAND, range(1, 2), changes_radio_state=False),
+)
+
+
 class FrameRejectedError(Exception):
     """The message must not reach the radio. ``code`` is a protocol error code."""
 
@@ -184,7 +201,11 @@ COMMAND_NOT_ALLOWED = "command_not_allowed"
 
 
 def check_frame(
-    message: object, *, radio_address: int, controller_address: int
+    message: object,
+    *,
+    radio_address: int,
+    controller_address: int,
+    allowlist: tuple[AllowedCommand, ...] = ALLOWLIST,
 ) -> tuple[Frame, AllowedCommand]:
     """Validate a hex-encoded message; return the frame and its allowlist entry.
 
@@ -210,7 +231,7 @@ def check_frame(
         raise FrameRejectedError(
             FRAME_INVALID, f"source 0x{frame.from_address:02X} is not the controller address"
         )
-    candidates = [entry for entry in ALLOWLIST if entry.matches(frame)]
+    candidates = [entry for entry in allowlist if entry.matches(frame)]
     if not candidates:
         raise FrameRejectedError(COMMAND_NOT_ALLOWED, f"{_describe(frame)} is not on the allowlist")
     for entry in candidates:

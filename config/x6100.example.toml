@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Start with the simulator. See docs/x6100.md for bench validation.
+[radio]
+model = "x6100"
+backend = "simulator"
+# When explicitly validating hardware, use the stable SERIAL-B by-id link:
+# port = "/dev/serial/by-id/REPLACE_WITH_X6100_SERIAL_B"
+baudrate = 19200
+radio_address = 0xa4
+controller_address = 0xe0
+identity = "196100"
+# CI-V PTT is disabled. This selection also rules out modem-line PTT.
+ptt_line = "civ"
+
+[safety]
+allow_transmit = false
+allow_atu_tune = false
+lease_renew_interval_s = 0.5
+lease_timeout_s = 2.0
+hard_limit_s = 180
+duty_window_s = 600
+duty_max_tx_s = 300
+
+[guard]
+socket_path = "@STATE@/guard.sock"
+tx_log_path = "@STATE@/tx.jsonl"
+state_dir = "@STATE@/guard"
+
+[server]
+socket_path = "@STATE@/server.sock"
+state_dir = "@STATE@/server"
+listen = ["127.0.0.1:8078"]
+
+[cluster]
+socket_path = "@STATE@/cluster.sock"
+
+# Optional audio capture. The simulator can use source = "synthetic".
+# Configure the X6100's capture device with its ALSA card name for hardware.
+# [audio]
+# source = "alsa"
+# device = "hw:CARD=REPLACE_WITH_X6100_CAPTURE_CARD,DEV=0"

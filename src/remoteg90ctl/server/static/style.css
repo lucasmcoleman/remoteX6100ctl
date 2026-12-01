@@ -375,3 +375,16 @@ dialog input { font-size: 1em; padding: 0.3em; }
 #resources.floating, #errors.floating, #about.floating { overflow: auto; }
 /* The volume keeps its width in the Receive audio block (its other sliders are narrower). */
 #controls #rx-dsp input#audio-volume[type=range]:not(#rx-eq input) { width: 8em; }
+
+/* Receive-only profile controls. Keep DOM IDs for the shared client. */
+html:not([data-radio-profile="x6100"]) :is(#x6100-brand, #x6100-about),
+html[data-radio-profile="x6100"] :is(
+  #brand, #vfo-name, #vfo-other, #power, #rf-gain, #atu-badge, #front-end-badge,
+  #agc-badge, #nb-badge, #split-badge, #ptt, #tx-level, #tx-meter,
+  #tx-audio-state, .audio-info-tag:last-of-type, #tx-dsp, #ft8-tx, #rtty-tx,
+  #rtty-type, #vfo-switch, #power-set, #atu-tune, #scan-controls, #seek-up, #seek-down,
+  #about p:not(#x6100-about p), label:has(#split-on, #rf-gain-input, #front-end,
+  #agc, #nb-on, #atu-on), .col-handle[data-bar="2"]
+) {
+  display: none;
+}

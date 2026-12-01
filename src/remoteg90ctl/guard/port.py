@@ -138,7 +138,11 @@ def make_port_factory(radio: RadioConfig) -> PortFactory:
         # The simulated radio reports the configured identity, so the check
         # passes in simulator mode once radio.identity is set.
         identity = radio.identity if radio.identity is not None else DEFAULT_IDENTITY
-        simulated = SimulatedSerialPort(SimulatedRadio(radio.radio_address, identity=identity))
+        simulated = SimulatedSerialPort(
+            SimulatedRadio(
+                radio.radio_address, identity=identity, plain_bcd_meter=radio.model == "x6100"
+            )
+        )
         simulated.set_lines(INACTIVE)
         return lambda: simulated
     if radio.port is None or radio.baudrate is None:  # guaranteed by config validation

@@ -278,7 +278,10 @@ def cmd_alc(conn: ServerConnection, _args: argparse.Namespace) -> int:
 def cmd_s_meter(conn: ServerConnection, _args: argparse.Namespace) -> int:
     """S-meter: the radio's reading and the raw level."""
     meter = _checked(conn.request("get_s_meter"))["s_meter"]
-    _out(f"{meter['text']} ({meter['db']:+.0f} dB from S9, level {meter['level']})")
+    if "db" in meter:
+        _out(f"{meter['text']} ({meter['db']:+.0f} dB from S9, level {meter['level']})")
+    else:
+        _out(str(meter["text"]))
     return EXIT_OK
 
 

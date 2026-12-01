@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 # Upper bounds from AGENTS.md rule 4. Configuration may shorten them, never extend.
 MAX_LEASE_RENEW_INTERVAL_S = 0.5
@@ -61,6 +61,9 @@ class Backend(StrEnum):
     HARDWARE = "hardware"
 
 
+RadioModel = Literal["g90", "x6100"]
+
+
 class PttLine(StrEnum):
     DTR = "dtr"
     RTS = "rts"
@@ -90,6 +93,7 @@ class RadioConfig:
     # USB and LSB are set as U-D and L-D (26 00 with the data flag): only in the
     # data modes does the G90 send receive audio to the DE-19 (owner, 2026-11-07).
     ssb_data_mode: bool = False
+    model: RadioModel = "g90"
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +362,8 @@ def parse_config(data: Mapping[str, Any], source: str | None = None) -> Config:
 
     if guard is not None and server is not None and guard.socket_path == server.socket_path:
         problems.append("server.socket_path: must differ from guard.socket_path")
+    if radio is not None and radio.model == "x6100" and safety is not None:
+        _validate_x6100(radio, safety, problems)
     # Each parser returns None only after recording a problem; the fallback
     # message guards against a parser that forgets to.
     if problems or radio is None or safety is None or guard is None or server is None:
@@ -377,7 +383,30 @@ def load_config(path: Path) -> Config:
     return parse_config(data, str(path))
 
 
+def _validate_x6100(radio: RadioConfig, safety: SafetyConfig, problems: list[str]) -> None:
+    if radio.ptt_line is not PttLine.CIV:
+        problems.append("radio.ptt_line: use 'civ' for the receive-only X6100 profile")
+    if safety.allow_transmit:
+        problems.append("safety.allow_transmit: the X6100 profile is receive-only")
+    if safety.allow_atu_tune:
+        problems.append("safety.allow_atu_tune: the X6100 profile is receive-only")
+    if radio.mute_speaker or radio.ssb_data_mode:
+        problems.append("radio: mute_speaker and ssb_data_mode are G90 settings")
+    if radio.backend is Backend.HARDWARE and radio.identity != bytes.fromhex("196100"):
+        problems.append("radio.identity: expected '196100' for X6100 hardware")
+
+
+def _parse_radio_model(s: _Section) -> RadioModel:
+    model_name = s.string("model", required=False, default="g90")
+    if model_name == "x6100":
+        return "x6100"
+    if model_name != "g90":
+        s.error("model", "must be 'g90' or 'x6100'")
+    return "g90"
+
+
 def _parse_radio(s: _Section) -> RadioConfig | None:
+    model = _parse_radio_model(s)
     backend_name = s.string("backend")
     backend: Backend | None = None
     if backend_name is not None:
@@ -451,6 +480,7 @@ def _parse_radio(s: _Section) -> RadioConfig | None:
         power_points,
         mute_speaker,
         ssb_data_mode,
+        model,
     )
 
 

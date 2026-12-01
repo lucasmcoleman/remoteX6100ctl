@@ -63,10 +63,13 @@ class SimulatedRadio:
         frequency_hz: int = 7_074_000,
         mode: Mode = Mode.USB,
         identity: bytes | None = DEFAULT_IDENTITY,
+        *,
+        plain_bcd_meter: bool = False,
     ) -> None:
         """``identity=None`` answers ``1D 19`` with NG, like firmware before 1.8."""
         self.address = address
         self.identity = identity
+        self._plain_bcd_meter = plain_bcd_meter
         self.frequency_hz = frequency_hz
         self.mode = mode
         self.filter_code = _DEFAULT_FILTER
@@ -208,7 +211,12 @@ class SimulatedRadio:
         key = (frame.command, frame.body[0]) if len(frame.body) == 1 else None
         if key not in values:
             return Frame(to, self.address, REPLY_NG)
-        data = frame.body + g90_level_to_bytes(values[key])
+        value = values[key]
+        if self._plain_bcd_meter and key == (Command.READ_METER, S_METER_SUBCOMMAND):
+            encoded = bytes.fromhex(f"{value:04d}")
+        else:
+            encoded = g90_level_to_bytes(value)
+        data = frame.body + encoded
         return Frame(to, self.address, frame.command, data)
 
     def _set_rf_power(self, to: int, body: bytes) -> Frame:

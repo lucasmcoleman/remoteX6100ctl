@@ -68,6 +68,7 @@ from remoteg90ctl.civ import (
     swr_meter_from_frame,
     vfo_frequency_from_frame,
 )
+from remoteg90ctl.config import RadioModel
 from remoteg90ctl.logging_setup import kv
 from remoteg90ctl.server.guard_client import GuardClient
 
@@ -96,11 +97,13 @@ class Cat:
         radio_address: int,
         controller_address: int,
         reply_timeout_s: float = REPLY_TIMEOUT_S,
+        model: RadioModel = "g90",
     ) -> None:
         self._guard = guard
         self._radio = radio_address
         self._controller = controller_address
         self._reply_timeout_s = reply_timeout_s
+        self._model = model
         # One CAT exchange at a time. A tuning request goes before the reads that
         # are waiting (follow loop, power meter), so dragging the fine slider or
         # the waterfall is not queued behind them (owner's decision 2026-11-08).
@@ -156,7 +159,10 @@ class Cat:
     async def get_s_meter(self) -> int:
         """S-meter level 0-255 (server/smeter.py converts it)."""
         request = read_s_meter_request(self._radio, self._controller)
-        return self._decode(s_meter_from_frame, await self._transact(request, Command.READ_METER))
+        frame = await self._transact(request, Command.READ_METER)
+        return self._decode(
+            lambda reply: s_meter_from_frame(reply, plain_bcd=self._model == "x6100"), frame
+        )
 
     async def get_atu(self) -> bool:
         """Whether the antenna tuner is on."""

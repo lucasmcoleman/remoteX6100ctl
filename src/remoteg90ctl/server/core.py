@@ -286,7 +286,9 @@ class ServerCore:
             if config.audio is not None
             else None
         )
-        self.tx_audio: TxAudio | None = TxAudio(config.audio) if config.audio is not None else None
+        self.tx_audio: TxAudio | None = (
+            TxAudio(config.audio) if config.audio is not None and not self.receive_only else None
+        )
         self.guard = GuardClient(
             config.guard.socket_path,
             on_event=self._on_guard_event,
@@ -296,6 +298,7 @@ class ServerCore:
             self.guard,
             radio_address=config.radio.radio_address,
             controller_address=config.radio.controller_address,
+            model=config.radio.model,
         )
         self.waterfall = self._attach_waterfall()
         # Last frequency and mode known from CAT (None until read).
@@ -396,9 +399,13 @@ class ServerCore:
 
     # Lifecycle
 
+    @property
+    def receive_only(self) -> bool:
+        return self._config.radio.model == "x6100"
+
     def hardware_checklist(self) -> dict[str, object] | None:
         """``status.hardware_checklist``; None with the simulator (nothing to check)."""
-        if self._config.radio.backend is not Backend.HARDWARE:
+        if self.receive_only or self._config.radio.backend is not Backend.HARDWARE:
             return None
         return checklist_state(
             self._config.server.state_dir / CHECKLIST_RECORD, self._config.radio.port
@@ -415,17 +422,19 @@ class ServerCore:
             )
         async with asyncio.TaskGroup() as group:
             group.create_task(self.guard.run())
-            group.create_task(self._watch_silent_clients())
-            group.create_task(self._watch_power())
-            if self._config.radio.mute_speaker:
-                group.create_task(self._watch_speaker())
-            group.create_task(self._remember_radio())
+            if not self.receive_only:
+                group.create_task(self._watch_silent_clients())
+                group.create_task(self._watch_power())
+                if self._config.radio.mute_speaker:
+                    group.create_task(self._watch_speaker())
+                group.create_task(self._remember_radio())
             group.create_task(self.cluster.run())
             group.create_task(self.cluster.keep_spots())
             if self.audio is not None:
                 group.create_task(self.audio.run())
             if self.iq is not None:
                 group.create_task(self.iq.run())
+            if self.iq is not None or self.receive_only:
                 group.create_task(self._follow_radio())
 
     def tx_account(self) -> str | None:
@@ -551,7 +560,7 @@ class ServerCore:
         session = Session(context, send)
         self._sessions.add(session)
         logger.info("client_connected", extra=kv(source=context.source))
-        if first_page and account is not None:
+        if first_page and account is not None and not self.receive_only:
             # The account's first open page: put the radio as the station left it.
             self._remembered.restored.discard(account)
             asyncio.get_running_loop().create_task(self._restore_radio(session, account))
@@ -683,6 +692,12 @@ class ServerCore:
         Also for the requests the web transport answers itself (subscriptions).
         """
         required = REQUEST_PERMISSIONS.get(request.type)
+        if (
+            self.receive_only
+            and request.type != "port_open"
+            and required in (Permission.TRANSMIT, Permission.TUNE)
+        ):
+            return error(request.id, FORBIDDEN, "the X6100 profile is receive-only")
         if required is None or required in session.context.permissions:
             return None
         logger.warning(
@@ -726,11 +741,7 @@ class ServerCore:
                 self._radio_state(hz=current)
                 return ok(request.id, hz=current)
             case "set_frequency":
-                hz = fields.get("hz")
-                if isinstance(hz, bool) or not isinstance(hz, int) or hz <= 0:
-                    return error(request.id, INVALID_VALUE, "'hz' must be a positive integer")
-                await self._tune(hz)
-                return ok(request.id)
+                return await self._set_frequency(request)
             case (
                 "get_power_meter"
                 | "set_rf_power"
@@ -747,13 +758,16 @@ class ServerCore:
                 | "set_nb"
                 | "get_rf_gain"
                 | "set_rf_gain"
-                | "get_s_meter"
                 | "get_alc"
                 | "get_vfo"
                 | "set_vfo"
                 | "set_split"
             ):
                 return await self._meters_and_tuner(session, request)
+            case "get_s_meter":
+                meter = await self.cat.get_s_meter()
+                self._s_meter_state(meter)
+                return ok(request.id, s_meter=self._s_meter_fields(meter))
             case "get_mode":
                 name = await self._read_mode()
                 self._radio_state(mode=name)
@@ -862,6 +876,8 @@ class ServerCore:
             request.id,
             version=__version__,
             backend=str(self._config.radio.backend),
+            radio_model=self._config.radio.model,
+            receive_only=self.receive_only,
             guard_connected=guard_status is not None,
             guard=guard_status,
             tx_active=tx is not None,
@@ -1332,6 +1348,8 @@ class ServerCore:
                 await self._end_tx(tx, notify_reason="client_silent")
 
     async def _meters_and_tuner(self, session: Session, request: Request) -> Message:
+        if self.receive_only:
+            return error(request.id, FORBIDDEN, "this control is unavailable on X6100")
         if request.type == "get_power_meter":
             return await self._get_power_meter(request)
         if request.type == "set_rf_power":
@@ -1346,10 +1364,6 @@ class ServerCore:
             return await self._vfo(request)
         if request.type in ("get_rf_gain", "set_rf_gain"):
             return await self._rf_gain(request)
-        if request.type == "get_s_meter":
-            meter = await self.cat.get_s_meter()
-            self._s_meter_state(meter)
-            return ok(request.id, s_meter=self._s_meter_fields(meter))
         if request.type == "get_alc":
             alc = await self.cat.get_alc()
             return ok(request.id, alc={"level": alc, "display": level_to_display(alc)})
@@ -1609,6 +1623,8 @@ class ServerCore:
         return ok(request.id, rf_gain=actual)
 
     def _s_meter_fields(self, level: int) -> dict[str, object]:
+        if self.receive_only:
+            return {"level": level, "text": f"Signal {level}/255"}
         db = level_to_db(level)
         return {"level": level, "db": round(db, 1), "text": db_to_text(db)}
 
@@ -1838,6 +1854,17 @@ class ServerCore:
             tx.session.send(event("tx_ended", lease=tx.token, reason="guard_disconnected"))
         self._broadcast(event("guard_disconnected"))
 
+    async def _set_frequency(self, request: Request) -> Message:
+        hz = request.fields.get("hz")
+        if isinstance(hz, bool) or not isinstance(hz, int) or hz <= 0:
+            return error(request.id, INVALID_VALUE, "'hz' must be a positive integer")
+        if self.receive_only and not (
+            500_000 <= hz <= 30_000_000 or 50_000_000 <= hz <= 54_000_000
+        ):
+            return error(request.id, INVALID_VALUE, "use 0.5-30 or 50-54 MHz for X6100")
+        await self._tune(hz)
+        return ok(request.id)
+
     async def _tune(self, hz: int) -> None:
         """Set the frequency; a burst of requests sends the newest value, not each one.
 
@@ -2054,6 +2081,9 @@ class ServerCore:
                 hz = await self.cat.get_frequency()
                 mode = await self._read_mode()
                 self._radio_state(hz=hz, mode=mode)
+                if self.receive_only:
+                    self._s_meter_state(await self.cat.get_s_meter())
+                    continue
                 vfo, other_hz = await self.cat.get_vfo_frequency(unselected=True)
                 self._vfo_state(vfo=vfo, other_hz=other_hz)
                 # In receive only: during a transmission the S-meter means nothing.

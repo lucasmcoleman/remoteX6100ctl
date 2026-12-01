@@ -118,7 +118,9 @@ class Harness:
         self._core_clock: Callable[[], float] = time.monotonic if real_time else self.clock
         # A fresh simulated port asserts both lines on open unless the guard lowers
         # them first, so these tests also prove the guard's open sequence.
-        self.port = port or SimulatedSerialPort(SimulatedRadio(RADIO), clock=self.clock)
+        self.port = port or SimulatedSerialPort(
+            SimulatedRadio(RADIO, plain_bcd_meter=config.radio.model == "x6100"), clock=self.clock
+        )
         self._ids = itertools.count(1)
         self.core = self.new_core()
 

@@ -46,7 +46,12 @@ from remoteg90ctl.config import (
     Config,
     PttLine,
 )
-from remoteg90ctl.guard.framecheck import FrameRejectedError, check_frame
+from remoteg90ctl.guard.framecheck import (
+    ALLOWLIST,
+    X6100_ALLOWLIST,
+    FrameRejectedError,
+    check_frame,
+)
 from remoteg90ctl.guard.protocol import ErrorCode, Request, error, event, ok
 from remoteg90ctl.guard.state import (
     ATU_TUNE_OVERRUN,
@@ -362,6 +367,8 @@ class GuardCore:
         its own switch, ``safety.allow_atu_tune``, instead of ``allow_transmit``.
         """
         found = []
+        if self._radio.model == "x6100":
+            found.append("the X6100 profile is receive-only")
         if self._port_state is not PortState.OPEN:
             found.append(f"serial port {self._port_state}: {self._port_detail}")
         elif self._identity is not IdentityState.CONFIRMED:
@@ -436,6 +443,7 @@ class GuardCore:
                 request.fields.get("frame"),
                 radio_address=self._radio.radio_address,
                 controller_address=self._radio.controller_address,
+                allowlist=X6100_ALLOWLIST if self._radio.model == "x6100" else ALLOWLIST,
             )
         except FrameRejectedError as exc:
             logger.warning(
@@ -457,6 +465,12 @@ class GuardCore:
         port = self._port
         if port is None:
             return error(request.id, ErrorCode.PORT_UNAVAILABLE, self._port_detail)
+        if (
+            self._radio.model == "x6100"
+            and self._radio.backend is Backend.HARDWARE
+            and self._identity is not IdentityState.CONFIRMED
+        ):
+            return error(request.id, ErrorCode.PORT_UNAVAILABLE, self._identity_detail)
         data = frame.to_bytes()
         try:
             port.write(data)

@@ -511,11 +511,19 @@ def read_s_meter_request(to_address: int, from_address: int) -> bytes:
     return build_frame(to_address, from_address, Command.READ_METER, S_METER_SUBCOMMAND)
 
 
-def s_meter_from_frame(frame: Frame) -> int:
+def s_meter_from_frame(frame: Frame, *, plain_bcd: bool = False) -> int:
     """Level 0-255 of an S-meter reply (``15 02``); 242 means below the scale (measured)."""
     if frame.command != Command.READ_METER or frame.body[:1] != bytes([S_METER_SUBCOMMAND]):
         raise CivParseError(f"command 0x{frame.command:02X} is not an S-meter reply")
-    return g90_level_from_bytes(frame.body[1:])
+    data = frame.body[1:]
+    if not plain_bcd:
+        return g90_level_from_bytes(data)
+    if len(data) != 2:
+        raise CivParseError("S-meter reply needs two BCD bytes")
+    value = decode_frequency(data[::-1])
+    if value > 255:
+        raise CivParseError(f"S-meter level {value} is outside 0-255")
+    return value
 
 
 def read_alc_request(to_address: int, from_address: int) -> bytes:

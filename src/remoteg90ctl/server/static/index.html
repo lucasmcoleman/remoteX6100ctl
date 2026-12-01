@@ -16,6 +16,7 @@
 <body>
   <header>
     <span id="brand"><img src="/static/logo.svg" alt="" width="40" height="40"><strong><span class="brand-remote">remote</span><span class="brand-g90">G90</span><span class="brand-ctl">ctl</span></strong></span>
+    <span id="x6100-brand"><strong>remoteX6100ctl</strong> <span>Receive only</span></span>
     <span id="vfo-block">
       <span><span id="vfo-name" class="vfo-tag" title="Selected VFO">–</span> <span id="frequency">— MHz</span></span>
       <span id="vfo-other" title="The other VFO">—</span>
@@ -291,6 +292,11 @@
   <aside id="about" hidden aria-label="About remoteG90ctl">
     <div id="about-title">About <button id="about-close" type="button" title="Close" aria-label="Close">×</button></div>
     <div id="about-body">
+      <div id="x6100-about">
+        <p><strong>remoteX6100ctl</strong></p>
+        <p>Receive-only control of the Xiegu X6100. This profile is awaiting hardware validation.</p>
+        <p><a href="https://github.com/lucasmcoleman/remoteX6100ctl" target="_blank" rel="noopener">Project source</a></p>
+      </div>
       <p class="about-name"><img src="/static/logo.svg" alt="" width="32" height="32"> <strong>remoteG90ctl</strong> <span id="about-version">version …</span></p>
       <p>Remote control of the Xiegu G90 in a web browser: CAT, receive and transmit audio, an I/Q waterfall, FT8/FT4 and a station log.</p>
       <p class="about-install"><button id="about-install" type="button" hidden title="Install this page as an app: an icon and its own window">install as app</button> <span id="about-install-hint"></span></p>

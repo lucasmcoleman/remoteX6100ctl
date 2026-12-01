@@ -273,7 +273,17 @@ class WebTransport:
     # Routes
 
     async def _index(self, _request: web.Request) -> web.StreamResponse:
-        return web.FileResponse(STATIC_DIR / "index.html")
+        path = STATIC_DIR / "index.html"
+        if not self._core.receive_only:
+            return web.FileResponse(path)
+        page = path.read_text(encoding="utf-8")
+        page = page.replace('<html lang="en">', '<html lang="en" data-radio-profile="x6100">')
+        page = page.replace("<title>remoteG90ctl</title>", "<title>remoteX6100ctl</title>")
+        page = page.replace(
+            "Receiver audio from the DE-19 card (radio in U-D/L-D)",
+            "Receive audio from the X6100 USB capture device",
+        )
+        return web.Response(text=page, content_type="text/html")
 
     async def _websocket(self, request: web.Request) -> web.StreamResponse:
         token = request.cookies.get(COOKIE)

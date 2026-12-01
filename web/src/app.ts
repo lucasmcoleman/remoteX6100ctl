@@ -144,6 +144,7 @@ const SELECTABLE_MODES = new Set(["LSB", "USB", "L-D", "U-D"]);
 // Amateur bands the G90 transmits on, IARU Region 1 edges in Hz (Poland's 60 m
 // allocation). Picking a band tunes to the last frequency used there in this
 // browser, or to the middle of the band (owner's request).
+const X6100_RECEIVE = document.documentElement.dataset.radioProfile === "x6100";
 const BANDS: readonly (readonly [string, number, number])[] = [
   ["160m", 1_810_000, 2_000_000],
   ["80m", 3_500_000, 3_800_000],
@@ -155,6 +156,7 @@ const BANDS: readonly (readonly [string, number, number])[] = [
   ["15m", 21_000_000, 21_450_000],
   ["12m", 24_890_000, 24_990_000],
   ["10m", 28_000_000, 29_700_000],
+  ...(X6100_RECEIVE ? [["6m", 50_000_000, 54_000_000] as const] : []),
 ];
 const BAND_MEMORY_KEY = "remoteg90ctl.bandMemory";
 // The last mode set on each band (owner's request 2026-11-15), next to the
@@ -1129,12 +1131,14 @@ class Connection {
       this.send("status");
       this.send("get_frequency");
       this.send("get_mode");
-      this.send("get_atu");
-      this.send("get_vfo");
-      this.send("get_front_end");
-      this.send("get_agc");
-      this.send("get_nb");
-      this.send("get_rf_gain");
+      if (!X6100_RECEIVE) {
+        this.send("get_atu");
+        this.send("get_vfo");
+        this.send("get_front_end");
+        this.send("get_agc");
+        this.send("get_nb");
+        this.send("get_rf_gain");
+      }
       this.send("get_s_meter");
       void this.request("get_bandplan").then((answer) => {
         if (answer.ok === true) this.view.setBandplan(answer as unknown as Bandplan);
@@ -1703,7 +1707,7 @@ class Radio {
   private setFrequency(hz: number): void {
     const before = this.view.radioHz;
     this.send("set_frequency", { hz });
-    this.showFrequency(hz); // at once; radio_state or the answer corrects it
+    if (!X6100_RECEIVE) this.showFrequency(hz); // optimistic display for the G90
     // A decoding window: its mode on a new band (on the same band the operator
     // may choose another mode; it is not remembered either).
     if (before === null || bandOf(before) !== bandOf(hz)) this.applyFixedMode(hz);
@@ -1717,6 +1721,12 @@ class Radio {
   // S-meter: S0 (-54 dB from S9) to S9+60 on the bar; the server converts the
   // radio's level with the measured scale (server/smeter.py).
   private showSMeter(meter: ServerMessage): void {
+    if (X6100_RECEIVE && typeof meter.level === "number") {
+      this.sMeter.title = "X6100 raw signal level (CI-V 15 02)";
+      this.sMeterText.textContent = String(meter.text);
+      this.sMeterBar.style.width = `${100 * meter.level / 255}%`;
+      return;
+    }
     if (typeof meter.db !== "number") return;
     this.sMeter.title = S_METER_TITLE;
     this.sMeterText.textContent = String(meter.text);
@@ -1970,6 +1980,7 @@ class Radio {
     }
     if (message.ok === false) {
       this.showError(String(message.message ?? message.error ?? "error"));
+      if (X6100_RECEIVE) return;
       this.send("get_frequency"); // undo the optimistic display
       this.send("get_mode");
       this.send("get_power_meter"); // and the power field
@@ -2023,6 +2034,7 @@ class Radio {
   private ssbAnswered: string | null = null;
 
   private askSsb(mode: string): void {
+    if (X6100_RECEIVE) return;
     if (mode !== "USB" && mode !== "LSB") {
       this.ssbAnswered = null;
       if (this.ssbDialog.open) this.ssbDialog.close();
@@ -3450,6 +3462,7 @@ function installTxControls(connection: Connection): void {
     await tx.prepare(raw ? "raw" : "opus", raw ? 0 : Number(bitrate.value));
   };
   const press = async (): Promise<void> => {
+    if (X6100_RECEIVE) return;
     if (scanGate.running()) {
       held = false;
       scanGate.stopForTx("PTT");
@@ -7248,6 +7261,7 @@ class Seeker {
   }
 
   toggle(direction: 1 | -1): void {
+    if (X6100_RECEIVE) return;
     if (this.running !== null) {
       this.stop();
       return;
@@ -7377,6 +7391,7 @@ function installTxOutput(connection: Connection): void {
   const opened = connection.onOpen;
   connection.onOpen = () => {
     opened();
+    if (X6100_RECEIVE) return;
     void connection.request("get_tx_output").then((answer) => {
       // Hidden also where the card has no such control (db: null; audit
       // 2026-11-15): every change would only fail.

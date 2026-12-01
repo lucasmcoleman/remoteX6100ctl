@@ -15,6 +15,16 @@ section 11:
 
 ## [Unreleased]
 
+### Added
+
+- Experimental X6100 receive-only profile with browser CAT, HF and 6 m tuning,
+  raw signal level, and optional USB receive audio.
+
+### Safety
+
+- The X6100 guard profile refuses transmitter keying and tuner requests and
+  forwards only the documented receive controls after the hardware identity check.
+
 ## [0.10.1rc1] — 2026-12-01
 
 A bug-fix release candidate after the code review of 2026-11-30. An FT8 band
