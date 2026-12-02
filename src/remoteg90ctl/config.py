@@ -109,6 +109,24 @@ class SafetyConfig:
     # Highest RF power a client may set (CI-V 14 0A, D44); None = setting the
     # power is refused. The guard does not check the value: this is the limit.
     max_rf_power_w: float | None = None
+    # Explicit limits for the X6100 simulator. Raw power levels have no watts calibration.
+    x6100_tx_ranges: tuple[tuple[int, int], ...] = ()
+    x6100_max_power_level: int | None = None
+
+
+def x6100_sim_tx_enabled(radio: RadioConfig, safety: SafetyConfig) -> bool:
+    return (
+        radio.model == "x6100"
+        and radio.backend is Backend.SIMULATOR
+        and radio.ptt_line is PttLine.CIV
+        and safety.allow_transmit
+        and not safety.allow_atu_tune
+        and bool(safety.x6100_tx_ranges)
+        and safety.x6100_max_power_level is not None
+        and 0 <= safety.x6100_max_power_level <= 255
+        and 0 < safety.lease_timeout_s <= 1.5
+        and 0 < safety.hard_limit_s <= 120
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,8 +404,11 @@ def load_config(path: Path) -> Config:
 def _validate_x6100(radio: RadioConfig, safety: SafetyConfig, problems: list[str]) -> None:
     if radio.ptt_line is not PttLine.CIV:
         problems.append("radio.ptt_line: use 'civ' for the receive-only X6100 profile")
-    if safety.allow_transmit:
-        problems.append("safety.allow_transmit: the X6100 profile is receive-only")
+    if safety.allow_transmit and not x6100_sim_tx_enabled(radio, safety):
+        problems.append(
+            "safety.allow_transmit: X6100 TX requires the simulator, explicit ranges and raw power"
+            " cap, lease_timeout_s <= 1.5 and hard_limit_s <= 120"
+        )
     if safety.allow_atu_tune:
         problems.append("safety.allow_atu_tune: the X6100 profile is receive-only")
     if radio.mute_speaker or radio.ssb_data_mode:
@@ -754,6 +775,22 @@ def _number(
     return number
 
 
+def _x6100_tx_ranges(s: _Section) -> tuple[tuple[int, int], ...]:
+    raw = s.raw("x6100_tx_ranges")
+    if raw is _MISSING:
+        return ()
+    if isinstance(raw, list) and all(
+        isinstance(item, list)
+        and len(item) == 2
+        and all(isinstance(hz, int) and not isinstance(hz, bool) for hz in item)
+        and 0 < item[0] < item[1]
+        for item in raw
+    ):
+        return tuple((lo, hi) for lo, hi in raw)
+    s.error("x6100_tx_ranges", "expected an array of [minimum_hz, maximum_hz] pairs")
+    return ()
+
+
 def _parse_safety(s: _Section) -> SafetyConfig | None:
     allow_transmit = s.boolean("allow_transmit", default=False)
     allow_atu_tune = s.boolean("allow_atu_tune", default=False)
@@ -772,6 +809,10 @@ def _parse_safety(s: _Section) -> SafetyConfig | None:
         if s.raw("max_rf_power_w") is not _MISSING
         else None
     )
+    ranges = _x6100_tx_ranges(s)
+    max_level = s.integer("x6100_max_power_level", required=False)
+    if max_level is not None and not 0 <= max_level <= 255:
+        s.error("x6100_max_power_level", "must be between 0 and 255")
     s.check_unknown()
     if (
         renew is None
@@ -790,6 +831,8 @@ def _parse_safety(s: _Section) -> SafetyConfig | None:
         duty_max_tx,
         allow_atu_tune,
         max_rf_power_w,
+        ranges,
+        max_level,
     )
 
 

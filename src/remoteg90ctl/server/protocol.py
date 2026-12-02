@@ -83,7 +83,7 @@ REQUEST_FIELDS: dict[str, frozenset[str]] = {
     "atu_tune": frozenset(),
     "set_rf_power": frozenset({"watts"}),
     "set_mode": frozenset({"mode"}),
-    "tx_request": frozenset({"dummy_load_confirmed", "antenna_confirmed"}),
+    "tx_request": frozenset({"dummy_load_confirmed", "antenna_confirmed", "audio_ready"}),
     "tx_renew": frozenset({"lease"}),
     "tx_release": frozenset({"lease"}),
     "ft8_transmit": frozenset({"lease", "mode", "message", "tone_hz", "level_db", "start_ms"}),

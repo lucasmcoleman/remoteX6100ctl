@@ -278,6 +278,12 @@ class WebTransport:
             return web.FileResponse(path)
         page = path.read_text(encoding="utf-8")
         page = page.replace('<html lang="en">', '<html lang="en" data-radio-profile="x6100">')
+        if self._core.x6100_sim_tx and self._core.tx_audio is not None:
+            page = page.replace(
+                'data-radio-profile="x6100"', 'data-radio-profile="x6100" data-x6100-sim-tx="on"'
+            )
+            page = page.replace("<span>Receive only</span>", "<span>TX simulation</span>")
+            page = page.replace("PTT (hold)</button>", "Simulate PTT (hold)</button>")
         page = page.replace("<title>remoteG90ctl</title>", "<title>remoteX6100ctl</title>")
         page = page.replace(
             "Receiver audio from the DE-19 card (radio in U-D/L-D)",

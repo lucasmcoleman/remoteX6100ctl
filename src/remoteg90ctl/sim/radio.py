@@ -76,6 +76,9 @@ class SimulatedRadio:
         self.received: list[bytes] = []
         # Set by the simulated port: a PTT line is asserted.
         self.keyed = False
+        self.civ_keyed = False
+        self.local_tx = False
+        self.vox_on = False
         # Power meter level (0-255) while keyed and emitting; 171 was measured at
         # 1 W. Tests set 0 for PTT without modulation.
         self.power_meter = 171
@@ -160,7 +163,7 @@ class SimulatedRadio:
             case Command.DATA_MODE | Command.SELECT_VFO | Command.SPLIT | Command.VFO_FREQUENCY:
                 return self._vfo(to, frame)
             case Command.TX_CONTROL:
-                return self._tuner(to, frame.body)
+                return self._tx_control(to, frame.body)
             case Command.FUNCTION | Command.ATTENUATOR:
                 return self._front_end(to, frame)
             case Command.SET_FREQUENCY:
@@ -190,7 +193,8 @@ class SimulatedRadio:
                 self.nb_level = step * 255 // 10
                 return Frame(to, self.address, REPLY_OK)
             return self._set_rf_power(to, frame.body)
-        power = self.power_meter if self.keyed else 0
+        keyed = self.keyed or self.civ_keyed or self.local_tx
+        power = self.power_meter if keyed else 0
         reading_power = (frame.command, frame.body[:1]) == (
             Command.READ_METER,
             bytes([POWER_METER_SUBCOMMAND]),
@@ -200,9 +204,9 @@ class SimulatedRadio:
             power = max(power, self.tune_meter_level)
         values = {
             (Command.READ_METER, POWER_METER_SUBCOMMAND): power,
-            (Command.READ_METER, SWR_METER_SUBCOMMAND): self.swr_meter if self.keyed else 0,
+            (Command.READ_METER, SWR_METER_SUBCOMMAND): self.swr_meter if keyed else 0,
             (Command.READ_METER, S_METER_SUBCOMMAND): self.s_meter,
-            (Command.READ_METER, ALC_SUBCOMMAND): self.alc if self.keyed else 0,
+            (Command.READ_METER, ALC_SUBCOMMAND): self.alc if keyed else 0,
             (Command.LEVEL, RF_POWER_SUBCOMMAND): self.rf_power,
             (Command.LEVEL, AF_SUBCOMMAND): self.af,
             (Command.LEVEL, NB_LEVEL_SUBCOMMAND): self.nb_level,
@@ -212,7 +216,7 @@ class SimulatedRadio:
         if key not in values:
             return Frame(to, self.address, REPLY_NG)
         value = values[key]
-        if self._plain_bcd_meter and key == (Command.READ_METER, S_METER_SUBCOMMAND):
+        if self._plain_bcd_meter:
             encoded = bytes.fromhex(f"{value:04d}")
         else:
             encoded = g90_level_to_bytes(value)
@@ -280,6 +284,21 @@ class SimulatedRadio:
             return Frame(to, self.address, REPLY_OK)
         return Frame(to, self.address, REPLY_NG)
 
+    def _tx_control(self, to: int, body: bytes) -> Frame:
+        if not self._plain_bcd_meter or body[:1] != b"\x00":
+            return self._tuner(to, body)
+        if len(body) == 1:
+            return Frame(
+                to,
+                self.address,
+                Command.TX_CONTROL,
+                bytes((0, int(self.civ_keyed or self.local_tx))),
+            )
+        if body in (b"\x00\x00", b"\x00\x01"):
+            self.civ_keyed = body[1] == 1
+            return Frame(to, self.address, REPLY_OK)
+        return Frame(to, self.address, REPLY_NG)
+
     def _tuner(self, to: int, body: bytes) -> Frame:
         """1C 01: read, off (00), on (01), tune (02). Anything else (1C 00 is PTT): NG."""
         if body == bytes([ATU_SUBCOMMAND]):
@@ -297,6 +316,8 @@ class SimulatedRadio:
         return Frame(to, self.address, REPLY_NG)
 
     def _front_end(self, to: int, frame: Frame) -> Frame:
+        if self._plain_bcd_meter and frame.command == Command.FUNCTION and frame.body == b"\x46":
+            return Frame(to, self.address, frame.command, bytes((0x46, int(self.vox_on))))
         if frame.command == Command.FUNCTION and frame.body[:1] == bytes([AGC_SUBCOMMAND]):
             return self._agc(to, frame.body)
         if frame.command == Command.FUNCTION and frame.body[:1] == bytes([NB_SUBCOMMAND]):

@@ -145,6 +145,7 @@ const SELECTABLE_MODES = new Set(["LSB", "USB", "L-D", "U-D"]);
 // allocation). Picking a band tunes to the last frequency used there in this
 // browser, or to the middle of the band (owner's request).
 const X6100_RECEIVE = document.documentElement.dataset.radioProfile === "x6100";
+const X6100_SIM_TX = document.documentElement.dataset.x6100SimTx === "on";
 const BANDS: readonly (readonly [string, number, number])[] = [
   ["160m", 1_810_000, 2_000_000],
   ["80m", 3_500_000, 3_800_000],
@@ -3405,7 +3406,7 @@ function installTxControls(connection: Connection): void {
     errorBox.show("Transmit: browser without WebCodecs (AudioEncoder) or without a microphone");
     return;
   }
-  let confirmed = false; // once per page session
+  let confirmed = X6100_SIM_TX; // hardware confirmation is irrelevant to the simulator
   let held = false;
   let lease: string | null = null;
   let renew: number | undefined;
@@ -3462,7 +3463,7 @@ function installTxControls(connection: Connection): void {
     await tx.prepare(raw ? "raw" : "opus", raw ? 0 : Number(bitrate.value));
   };
   const press = async (): Promise<void> => {
-    if (X6100_RECEIVE) return;
+    if (X6100_RECEIVE && !X6100_SIM_TX) return;
     if (scanGate.running()) {
       held = false;
       scanGate.stopForTx("PTT");
@@ -3477,9 +3478,17 @@ function installTxControls(connection: Connection): void {
       return;
     }
     held = true;
-    await prepareMic();
+    try {
+      await prepareMic();
+    } catch {
+      held = false;
+      errorBox.show("Microphone could not be opened");
+      return;
+    }
     if (!held) return; // released while the microphone was opening
-    txRequestId = connection.send("tx_request", { antenna_confirmed: true });
+    txRequestId = connection.send("tx_request", X6100_SIM_TX
+      ? { audio_ready: tx.ready }
+      : { antenna_confirmed: true });
   };
   const release = (): void => {
     held = false;
@@ -3613,6 +3622,10 @@ function installTxControls(connection: Connection): void {
       }, RENEW_MS);
     } else if (renewId !== 0 && message.id === renewId && message.ok === true) {
       showTxState(message);
+    } else if (message.event === "tx_stuck") {
+      errorBox.show(String(message.message ?? "X6100 TX STUCK"));
+    } else if (message.event === "local_tx" && message.active === true) {
+      errorBox.show("Radio is transmitting locally");
     } else if (message.event === "tx_ended" && message.lease === lease) {
       lease = null; // the server or guard ended it (limit, silence, error)
       stopCall("");

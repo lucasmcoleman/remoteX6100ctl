@@ -19,11 +19,13 @@ section 11:
 
 - Experimental X6100 receive-only profile with browser CAT, HF and 6 m tuning,
   raw signal level, and optional USB receive audio.
+- Opt-in X6100 PTT simulation with browser audio to an in-memory sink.
 
 ### Safety
 
-- The X6100 guard profile refuses transmitter keying and tuner requests and
-  forwards only the documented receive controls after the hardware identity check.
+- X6100 hardware remains receive-only. The simulator requires confirmed CI-V key and release,
+  a client lease, and verified simulated TX settings. A failed release locks TX until
+  RX is confirmed and the operator unlocks. ATU tuning remains disabled.
 
 ## [0.10.1rc1] — 2026-12-01
 

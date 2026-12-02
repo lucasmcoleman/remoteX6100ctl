@@ -33,7 +33,7 @@ from remoteg90ctl.bandplan import BANDS, PLANS, in_band, region_of
 from remoteg90ctl.checklist_record import RECORD as CHECKLIST_RECORD
 from remoteg90ctl.checklist_record import checklist_state
 from remoteg90ctl.civ import AGC_MODES, NB_LEVEL_STEPS, RF_GAIN_MAX, RF_GAIN_MIN, Mode
-from remoteg90ctl.config import Backend, Config, IqSourceKind
+from remoteg90ctl.config import AudioSourceKind, Backend, Config, IqSourceKind, x6100_sim_tx_enabled
 from remoteg90ctl.iq.dsp import Spectrum
 from remoteg90ctl.logging_setup import kv
 from remoteg90ctl.server.accounts import AccountsError, AccountStore
@@ -286,8 +286,15 @@ class ServerCore:
             if config.audio is not None
             else None
         )
+
         self.tx_audio: TxAudio | None = (
-            TxAudio(config.audio) if config.audio is not None and not self.receive_only else None
+            TxAudio(config.audio)
+            if config.audio is not None
+            and (
+                not self.receive_only
+                or (self.x6100_sim_tx and config.audio.source is AudioSourceKind.SYNTHETIC)
+            )
+            else None
         )
         self.guard = GuardClient(
             config.guard.socket_path,
@@ -403,6 +410,10 @@ class ServerCore:
     def receive_only(self) -> bool:
         return self._config.radio.model == "x6100"
 
+    @property
+    def x6100_sim_tx(self) -> bool:
+        return x6100_sim_tx_enabled(self._config.radio, self._config.safety)
+
     def hardware_checklist(self) -> dict[str, object] | None:
         """``status.hardware_checklist``; None with the simulator (nothing to check)."""
         if self.receive_only or self._config.radio.backend is not Backend.HARDWARE:
@@ -422,8 +433,9 @@ class ServerCore:
             )
         async with asyncio.TaskGroup() as group:
             group.create_task(self.guard.run())
-            if not self.receive_only:
+            if not self.receive_only or self.x6100_sim_tx:
                 group.create_task(self._watch_silent_clients())
+            if not self.receive_only:
                 group.create_task(self._watch_power())
                 if self._config.radio.mute_speaker:
                     group.create_task(self._watch_speaker())
@@ -696,8 +708,13 @@ class ServerCore:
             self.receive_only
             and request.type != "port_open"
             and required in (Permission.TRANSMIT, Permission.TUNE)
+            and not (
+                self.x6100_sim_tx
+                and session.context.kind == "web"
+                and request.type in ("tx_request", "tx_renew", "tx_release", "tx_unlock")
+            )
         ):
-            return error(request.id, FORBIDDEN, "the X6100 profile is receive-only")
+            return error(request.id, FORBIDDEN, "this transmit operation is unavailable on X6100")
         if required is None or required in session.context.permissions:
             return None
         logger.warning(
@@ -877,7 +894,9 @@ class ServerCore:
             version=__version__,
             backend=str(self._config.radio.backend),
             radio_model=self._config.radio.model,
-            receive_only=self.receive_only,
+            receive_only=self.receive_only
+            and not (self.x6100_sim_tx and self.tx_audio is not None),
+            x6100_sim_tx=self.x6100_sim_tx and self.tx_audio is not None,
             guard_connected=guard_status is not None,
             guard=guard_status,
             tx_active=tx is not None,
@@ -924,6 +943,10 @@ class ServerCore:
     # Transmit lease relay
 
     async def _tx_request(self, session: Session, request: Request) -> Message:
+        if self.x6100_sim_tx and (
+            self.tx_audio is None or request.fields.get("audio_ready") is not True
+        ):
+            return error(request.id, AUDIO_UNAVAILABLE, "X6100 simulation needs browser audio")
         confirmed = request.fields.get("dummy_load_confirmed", False)
         on_antenna = request.fields.get("antenna_confirmed", False)
         if not isinstance(confirmed, bool) or not isinstance(on_antenna, bool):
@@ -1326,7 +1349,7 @@ class ServerCore:
         # for a plain release: a server-side end with a reason (a silent
         # client, a failed card, shutdown) may race the guard's own expiry,
         # and then the tail would come after PTT (review 2026-11-21).
-        self._ending_own_lease = notify_reason is None
+        self._ending_own_lease = notify_reason is None and not self.x6100_sim_tx
         try:
             self._tx = None
         finally:
@@ -1756,6 +1779,11 @@ class ServerCore:
         In split the G90 transmits on the unselected VFO, in that VFO's mode
         (measured 2026-11-08); split is read fresh, never taken from the cache.
         """
+        if self.x6100_sim_tx:
+            # The guard separately reads and enforces split-off immediately before keying.
+            hz, name = await self.cat.get_frequency(), await self._read_mode()
+            self._radio_state(hz=hz, mode=name)
+            return hz, name, False
         split = await self.cat.get_split()
         self._vfo_state(split=split)
         if split:
@@ -1791,7 +1819,9 @@ class ServerCore:
                         tx.session.send(
                             event("tx_ended", lease=tx.token, reason=message.get("reason"))
                         )
-            case "port_lost" | "line_fault" | "atu_tune_overrun" as name:
+            case "local_tx":
+                self._broadcast(event("local_tx", active=message.get("active")))
+            case "port_lost" | "line_fault" | "atu_tune_overrun" | "tx_stuck" as name:
                 self._broadcast(event(name, message=message.get("message")))
             case "atu_tune_end":
                 # The page warns when the radio did not tune (owner, 2026-11-14).

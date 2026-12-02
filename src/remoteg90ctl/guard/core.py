@@ -31,6 +31,7 @@ from remoteg90ctl import __version__
 from remoteg90ctl.civ import (
     BROADCAST_ADDRESS,
     POWER_METER_SUBCOMMAND,
+    REPLY_OK,
     Command,
     Frame,
     FrameSplitter,
@@ -45,7 +46,9 @@ from remoteg90ctl.config import (
     Backend,
     Config,
     PttLine,
+    x6100_sim_tx_enabled,
 )
+from remoteg90ctl.guard import x6100
 from remoteg90ctl.guard.framecheck import (
     ALLOWLIST,
     X6100_ALLOWLIST,
@@ -135,6 +138,9 @@ class EndReason(StrEnum):
     LINE_MISMATCH = "line_mismatch"
     SHUTDOWN = "shutdown"
     ERROR = "error"
+    TX_INTERLOCK = "tx_interlock"
+    HIGH_SWR = "high_swr"
+    TX_STUCK = "tx_stuck"
     DUTY_LIMIT = "duty_limit"
 
 
@@ -182,6 +188,16 @@ class GuardCore:
         self._radio = config.radio
         self._safety = safety
         self._port_factory = port_factory
+        self._civ_tx = x6100_sim_tx_enabled(self._radio, safety)
+        self._civ_target: x6100.TxTarget | None = None
+        self._civ_poll_at = 0.0
+        self._civ_swr_high = 0
+        self._civ_stuck = False
+        self._civ_retry_at = 0.0
+        self._civ_retry_until = 0.0
+        self._civ_local_tx: bool | None = None
+        self._civ_reply: Frame | None = None
+        self._civ_expected: tuple[int, bytes, int] | None = None
         self._clock = clock
         self._txlog = txlog if txlog is not None else TxLog(config.guard.tx_log_path)
         self._lockouts = LockoutStore(config.guard.state_dir)
@@ -257,8 +273,14 @@ class GuardCore:
             lockout=lockout.reason if lockout else None,
         )
         # If this fails, tx_request fails on the same write: no transmission possible.
-        self._write_marker(tx_active=False)
+        recovering_civ = self._civ_tx and previous.unclean and previous.tx_active
+        if not recovering_civ:
+            self._write_marker(tx_active=False)
         self._open_port()
+        if recovering_civ:
+            self._release_civ_ptt()
+            if not self._civ_stuck:
+                self._write_marker(tx_active=False)
 
     def shutdown(self, *, clean: bool) -> None:
         """End any transmission and close the port.
@@ -270,7 +292,7 @@ class GuardCore:
         if self._lease is not None:
             self._end_lease(EndReason.SHUTDOWN if clean else EndReason.ERROR, update_marker=clean)
         self._close_port()
-        if not clean:
+        if not clean or self._civ_stuck:
             return
         self._log_tx("guard_stop")
         if self._lockout_unsaved and self._lockout is not None:
@@ -336,6 +358,7 @@ class GuardCore:
         self._read_port()
         self._check_lease()
         self._check_tune()
+        self._poll_civ_tx()
 
     def client_disconnected(self) -> None:
         self._expected_echo = None
@@ -367,8 +390,10 @@ class GuardCore:
         its own switch, ``safety.allow_atu_tune``, instead of ``allow_transmit``.
         """
         found = []
-        if self._radio.model == "x6100":
-            found.append("the X6100 profile is receive-only")
+        if self._radio.model == "x6100" and (tuning or not self._civ_tx):
+            found.append("X6100 tuning and hardware transmit are disabled")
+        if self._civ_stuck:
+            found.append("X6100 TX STUCK: receive state unconfirmed")
         if self._port_state is not PortState.OPEN:
             found.append(f"serial port {self._port_state}: {self._port_detail}")
         elif self._identity is not IdentityState.CONFIRMED:
@@ -378,7 +403,7 @@ class GuardCore:
             if hardware and not self._safety.allow_atu_tune:
                 found.append("safety.allow_atu_tune is false")
         else:
-            if self._radio.ptt_line is PttLine.CIV:
+            if self._radio.ptt_line is PttLine.CIV and not self._civ_tx:
                 found.append("PTT via CI-V is not implemented (radio.ptt_line = 'civ')")
             if hardware and not self._safety.allow_transmit:
                 found.append("safety.allow_transmit is false")
@@ -414,6 +439,8 @@ class GuardCore:
                 "reply": self._identity_reply.hex() if self._identity_reply is not None else None,
             },
             "tx": lease_info,
+            "tx_stuck": self._civ_stuck,
+            "local_tx": self._civ_local_tx,
             # An antenna tuning the guard is waiting to see end (D43).
             "tuning": self._tune is not None,
             "lockout": (
@@ -471,6 +498,12 @@ class GuardCore:
             and self._identity is not IdentityState.CONFIRMED
         ):
             return error(request.id, ErrorCode.PORT_UNAVAILABLE, self._identity_detail)
+        if (
+            entry.changes_radio_state
+            and self._civ_tx
+            and (self._civ_stuck or x6100.tx_status(self._read_civ_safety) is not False)
+        ):
+            return error(request.id, ErrorCode.TX_ACTIVE, "local TX or receive state unavailable")
         data = frame.to_bytes()
         try:
             port.write(data)
@@ -491,6 +524,10 @@ class GuardCore:
         ):
             return error(request.id, ErrorCode.BAD_REQUEST, "'frequency_hz' must be an integer")
         refused = self._refuse_unless_free(request)
+        if refused is not None:
+            return refused
+
+        refused = self._preflight_civ_tx(request, frequency)
         if refused is not None:
             return refused
 
@@ -527,7 +564,11 @@ class GuardCore:
             self._end_lease(EndReason.ERROR, detail="port closed before PTT")
             return error(request.id, ErrorCode.PORT_UNAVAILABLE, "serial port is not open")
         try:
-            actual = self._apply_lines(port, self._ptt_target, "ptt_on")
+            actual = (
+                port.read_lines()
+                if self._civ_tx
+                else self._apply_lines(port, self._ptt_target, "ptt_on")
+            )
         except PortLostError as exc:
             self._port_lost(str(exc))
             return error(request.id, ErrorCode.PORT_UNAVAILABLE, str(exc))
@@ -540,6 +581,9 @@ class GuardCore:
             detail = f"PTT lines not confirmed after assert (read {actual})"
             self._port_lost(detail, lease_reason=EndReason.LINE_MISMATCH)
             return error(request.id, ErrorCode.PORT_UNAVAILABLE, detail)
+        refused = self._confirm_civ_key(request)
+        if refused is not None:
+            return refused
         logger.info("tx_started", extra=kv(lease=lease_id, source=source, frequency_hz=frequency))
         return ok(
             request.id,
@@ -549,6 +593,36 @@ class GuardCore:
             hard_limit_s=self._safety.hard_limit_s,
             remaining_s=round(self._remaining(self._lease, self._clock()), 3),
         )
+
+    def _preflight_civ_tx(self, request: Request, frequency: int | None) -> Message | None:
+        if not self._civ_tx:
+            return None
+        target, detail = x6100.preflight(self._read_civ_safety, self._safety)
+        if target is None:
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, detail)
+        if target.frequency_hz != frequency:
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, "TX frequency changed")
+        self._civ_target = target
+        return None
+
+    def _confirm_civ_key(self, request: Request) -> Message | None:
+        if not self._civ_tx:
+            return None
+        # Check again after the durable TX records: the radio can change locally
+        # while those writes are in progress.
+        target, detail = x6100.preflight(self._read_civ_safety, self._safety)
+        if target is None or target != self._civ_target:
+            self._end_lease(EndReason.TX_INTERLOCK, detail=detail, civ_key_attempted=False)
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, detail or "TX target changed")
+        if not self._set_civ_ptt(True):
+            self._end_lease(EndReason.TX_INTERLOCK, detail="X6100 key unconfirmed")
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, "X6100 key unconfirmed")
+        if self._stopping:
+            self._end_lease(EndReason.SHUTDOWN)
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, "guard is shutting down")
+        self._civ_swr_high = 0
+        self._civ_poll_at = self._clock()
+        return None
 
     def _refuse_unless_free(self, request: Request, *, tuning: bool = False) -> Message | None:
         """The refusal for a transmission that may not start now, else None."""
@@ -721,11 +795,15 @@ class GuardCore:
         if self._matching_lease(request) is None:
             return error(request.id, ErrorCode.UNKNOWN_LEASE, "no such active lease")
         self._end_lease(EndReason.RELEASED)
+        if self._civ_stuck:
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, "X6100 TX STUCK")
         return ok(request.id)
 
     def _handle_tx_unlock(self, request: Request) -> Message:
         if self._lease is not None:
             return error(request.id, ErrorCode.TX_BUSY, "cannot unlock during a transmission")
+        if self._civ_tx and x6100.tx_status(self._read_civ_safety) is not False:
+            return self._refuse_tx(request, ErrorCode.TX_BLOCKED, "X6100 receive state unconfirmed")
         previous = self._lockout
         if previous is None:
             return ok(request.id, was_locked=False)
@@ -735,6 +813,8 @@ class GuardCore:
             logger.error("lockout_clear_failed", extra=kv(error=exc))
             return error(request.id, ErrorCode.STATE_WRITE_FAILED, f"unlock not saved: {exc}")
         self._lockout = None
+        self._civ_stuck = False
+        self._civ_retry_until = 0.0
         self._lockout_unsaved = False
         self._write_marker(tx_active=False)
         self._log_tx("tx_unlock", previous_reason=previous.reason, locked_since=previous.since)
@@ -841,13 +921,25 @@ class GuardCore:
         self._log_tx("lockout", reason=HARD_LIMIT)
 
     def _end_lease(
-        self, reason: EndReason, *, detail: str | None = None, update_marker: bool = True
+        self,
+        reason: EndReason,
+        *,
+        detail: str | None = None,
+        update_marker: bool = True,
+        civ_key_attempted: bool = True,
     ) -> None:
         lease = self._lease
         if lease is None:
             return
         self._lease = None
         confirmed = self._lower_lines()
+        if self._civ_tx:
+            if civ_key_attempted:
+                self._release_civ_ptt()
+            self._civ_target = None
+            if self._civ_stuck:
+                reason = EndReason.TX_STUCK
+                detail = "X6100 TX STUCK: receive state unconfirmed"
         ended_at = self._clock()
         duration = ended_at - lease.started_at
         self._record_transmission((lease.started_at, ended_at))
@@ -861,7 +953,7 @@ class GuardCore:
             reason=str(reason),
             detail=detail,
         )
-        if update_marker:
+        if update_marker and not self._civ_stuck:
             self._write_marker(tx_active=False)
         self._events.append(event("tx_ended", lease=lease.id, reason=str(reason)))
         log = logger.info if reason is EndReason.RELEASED else logger.warning
@@ -1027,10 +1119,116 @@ class GuardCore:
             logger.debug("civ_rx", extra=kv(frame=raw.hex(), kind="identity", forwarded=False))
             return
         if item.to_address == self._radio.controller_address:
+            if self._civ_expected is not None:
+                if item.is_ng:
+                    return
+                command, prefix, length = self._civ_expected
+                if (
+                    item.command == command
+                    and len(item.body) == length
+                    and item.body.startswith(prefix)
+                ):
+                    self._civ_reply = item
+                    return
             self._tune_meter_reading(item)  # read only; the reply still goes to the server
         kind = "broadcast" if item.to_address == BROADCAST_ADDRESS else "reply"
         logger.debug("civ_rx", extra=kv(frame=raw.hex(), kind=kind, forwarded=True))
         self._events.append(event("civ_rx", frame=raw.hex()))
+
+    def _read_civ_safety(self, command: Command, prefix: bytes, length: int) -> Frame | None:
+        """One guard-owned query against the in-process simulator's immediate replies."""
+        request = Frame(self._radio.radio_address, self._radio.controller_address, command, prefix)
+        return self._civ_sim_query(request, (command, prefix, length))
+
+    def _civ_sim_query(self, request: Frame, expected: tuple[int, bytes, int]) -> Frame | None:
+        # This synchronous transaction is only suitable for the in-process simulator.
+        port = self._port
+        if not self._civ_tx or port is None:
+            return None
+        self._read_port()  # drain prior CAT replies before issuing the guard query
+        if self._port is not port:
+            return None
+        frame = request.to_bytes()
+        self._civ_reply = None
+        self._civ_expected = expected
+        try:
+            port.write(frame)
+            self._expected_echo = frame
+            self._read_port()
+            return self._civ_reply
+        except PortLostError as exc:
+            self._port_lost(str(exc))
+            return None
+        finally:
+            self._civ_expected = None
+
+    def _set_civ_ptt(self, active: bool) -> bool:
+        port = self._port
+        if (
+            not self._civ_tx
+            or port is None
+            or self._identity is not IdentityState.CONFIRMED
+            or (active and self._stopping)
+        ):
+            return False
+        request = Frame(
+            self._radio.radio_address,
+            self._radio.controller_address,
+            Command.TX_CONTROL,
+            x6100.PTT + bytes((int(active),)),
+        )
+        ack = self._civ_sim_query(request, (REPLY_OK, b"", 0))
+        status = x6100.tx_status(self._read_civ_safety)
+        return status is active and (not active or ack is not None)
+
+    def _release_civ_ptt(self) -> None:
+        if self._set_civ_ptt(False):
+            return
+        self._civ_stuck = True
+        now = self._clock()
+        self._civ_retry_at = now + 0.1
+        self._civ_retry_until = now + 2
+        self._lockout = Lockout(x6100.TX_STUCK, self._txlog.timestamp())
+        self._lockout_unsaved = not self._persist_lockout(self._lockout)
+        self._log_tx("lockout", reason=x6100.TX_STUCK)
+        logger.critical("x6100_tx_stuck")
+        self._events.append(event("tx_stuck", message="X6100 TX STUCK: receive state unconfirmed"))
+
+    def _poll_civ_tx(self) -> None:
+        now = self._clock()
+        if not self._civ_tx:
+            return
+        if self._civ_stuck and self._civ_retry_at <= now <= self._civ_retry_until:
+            self._civ_retry_at = now + 0.1
+            if self._set_civ_ptt(False):
+                self._civ_retry_until = 0.0
+                self._write_marker(tx_active=False)
+        if now < self._civ_poll_at:
+            return
+        self._civ_poll_at = now + x6100.POLL_INTERVAL_S
+        if self._lease is None:
+            status = x6100.tx_status(self._read_civ_safety)
+            local_tx = None if self._civ_stuck else status
+            if local_tx != self._civ_local_tx:
+                self._civ_local_tx = local_tx
+                self._events.append(event("local_tx", active=local_tx))
+            return
+        target, detail = x6100.read_target(self._read_civ_safety, self._safety)
+        if (
+            target is None
+            or target != self._civ_target
+            or x6100.tx_status(self._read_civ_safety) is not True
+        ):
+            self._end_lease(EndReason.TX_INTERLOCK, detail=detail or "TX target or state changed")
+            return
+        swr = x6100.raw_level(self._read_civ_safety, Command.READ_METER, x6100.SWR)
+        alc = x6100.raw_level(self._read_civ_safety, Command.READ_METER, x6100.ALC)
+        if swr is None or alc is None:
+            self._end_lease(EndReason.TX_INTERLOCK, detail="TX meter data unavailable")
+            return
+        self._civ_swr_high = self._civ_swr_high + 1 if swr > 120 else 0
+        if self._civ_swr_high >= 2:
+            self._end_lease(EndReason.HIGH_SWR)
 
     def _lower_lines(self) -> bool:
         """Lower PTT; True if the inactive state was confirmed (or the port is closed)."""

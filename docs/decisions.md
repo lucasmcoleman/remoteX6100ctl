@@ -724,3 +724,17 @@ Four presets of the browser's microphone processing — DX, Local and two
 operator slots — change only browser settings. They are starting points chosen
 without listening tests and will be tuned on the air. Safety is unaffected:
 the server's limiter and "audio only during a lease" apply as always.
+
+## X6100 fork — simulated CI-V transmit (2026-12-02)
+
+Lucas approved work on X6100 transmit in #remotex6100ctl message 35258. The
+safety design is tracked in job 2664, and the implementation in job 2667.
+
+The guard remains the sole serial owner. Existing persistent lockout, explicit
+unlock, duty history and regional signal limits still apply. No automatic
+changes to power are authorized. Opt-in X6100 PTT runs against the simulator.
+Its browser audio sink is in memory. Hardware TX and ATU tuning remain disabled
+pending physical fail-safe and protocol validation. The same guard can retry a
+release after a recoverable link error, but a host-side stop hook cannot release
+the transmitter after loss of host or USB communication. See [the X6100
+profile](x6100.md) for documented CI-V behavior and bench acceptance blockers.

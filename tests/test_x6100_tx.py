@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Phase-one CI-V safety tests, with a simulated port only."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from guard_helpers import CTRL, RADIO, Harness, make_config
+from remoteg90ctl.civ import build_frame
+from remoteg90ctl.config import (
+    AudioConfig,
+    AudioSourceKind,
+    Backend,
+    ConfigError,
+    PttLine,
+    parse_config,
+)
+from remoteg90ctl.guard.core import GuardCore
+from remoteg90ctl.serial_port import INACTIVE
+from remoteg90ctl.server.audio_service import FRAME_TX_AUDIO, HEADER
+from remoteg90ctl.server.tx_audio import CODEC_RAW, FRAME_SAMPLES
+from server_helpers import async_wait_for, running_system
+from test_config import config_with
+from test_web import OURS, ask, start_logged_in
+
+
+@pytest.fixture
+def station(tmp_path: Path) -> Harness:
+    config = make_config(
+        tmp_path, ptt_line=PttLine.CIV, allow_transmit=True, lease_timeout_s=1.5, hard_limit_s=2
+    )
+    config = replace(
+        config,
+        radio=replace(config.radio, model="x6100"),
+        safety=replace(
+            config.safety, x6100_tx_ranges=((7_000_000, 7_300_000),), x6100_max_power_level=25
+        ),
+    )
+    harness = Harness(config)
+    harness.port.radio.rf_power = 20
+    harness.port.radio.data_mode = True
+    harness.core.start()
+    return harness
+
+
+@pytest.mark.parametrize("end", ["release", "disconnect", "shutdown", "expiry", "limit"])
+def test_civ_lease_releases_without_asserting_lines(station: Harness, end: str) -> None:
+    lease = station.start_tx()
+    assert station.port.radio.civ_keyed
+    assert all(item.state == INACTIVE for item in station.port.history)
+    if end == "release":
+        assert station.send("tx_release", lease=lease)["ok"]
+    elif end == "disconnect":
+        station.core.client_disconnected()
+    elif end == "shutdown":
+        station.core.shutdown(clean=True)
+    else:
+        station.clock.advance(1.5 if end == "expiry" else 2)
+        station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert (station.core.lockout is not None) == (end == "limit")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("local_tx", True),
+        ("vox_on", True),
+        ("split", True),
+        ("rf_power", 26),
+        ("data_mode", False),
+        ("frequency_hz", 7_299_900),
+    ],
+)
+def test_bad_radio_state_blocks_key(station: Harness, field: str, value: object) -> None:
+    setattr(station.port.radio, field, value)
+    result = station.send("tx_request", source="test", frequency_hz=station.port.radio.frequency_hz)
+    assert not result["ok"]
+    assert build_frame(RADIO, CTRL, 0x1C, data=b"\x00\x01") not in station.port.written
+
+
+def test_local_tx_blocks_tuning_but_not_reads(station: Harness) -> None:
+    station.port.radio.local_tx = True
+    frame = build_frame(RADIO, CTRL, 0x06, data=b"\x03").hex()
+    assert station.send("civ", frame=frame)["error"] == "tx_active"
+    assert station.send("civ", frame=build_frame(RADIO, CTRL, 0x03).hex())["ok"]
+
+
+def test_hardware_refuses_civ_tx_despite_opt_in(station: Harness) -> None:
+    config = replace(station.config, radio=replace(station.config.radio, backend=Backend.HARDWARE))
+    core = GuardCore(config, lambda: station.port)
+    station.core.shutdown(clean=True)
+    station.core = core
+    core.start()
+    assert station.tx_request()["error"] == "tx_blocked"
+    assert build_frame(RADIO, CTRL, 0x1C, data=b"\x00\x01") not in station.port.written
+
+
+def test_high_swr_ends_after_two_consecutive_polls(station: Harness) -> None:
+    station.start_tx()
+    station.port.radio.swr_meter = 121
+    station.core.poll()
+    assert station.port.radio.civ_keyed
+    station.clock.advance(0.25)
+    station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_end")[-1]["reason"] == "high_swr"
+
+
+def test_local_retune_ends_lease(station: Harness) -> None:
+    station.start_tx()
+    station.port.radio.frequency_hz = 7_300_000
+    station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
+
+
+def test_missing_key_readback_refuses_lease_and_releases(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handle = station.port.radio.handle
+    query = build_frame(RADIO, CTRL, 0x1C, data=b"\x00")
+
+    def omit_key_status(message: bytes) -> bytes:
+        if message == query and station.port.radio.civ_keyed:
+            return b""
+        return handle(message)
+
+    monkeypatch.setattr(station.port.radio, "handle", omit_key_status)
+    assert not station.tx_request()["ok"]
+    assert not station.core.tx_active
+    assert not station.port.radio.civ_keyed
+
+
+def test_unconfirmed_release_retries_and_requires_unlock(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease = station.start_tx()
+    handle = station.port.radio.handle
+    release = build_frame(RADIO, CTRL, 0x1C, data=b"\x00\x00")
+
+    def ignore_release(message: bytes) -> bytes:
+        return b"" if message == release else handle(message)
+
+    monkeypatch.setattr(station.port.radio, "handle", ignore_release)
+    assert not station.send("tx_release", lease=lease)["ok"]
+    assert station.port.radio.civ_keyed
+    assert station.core.status()["tx_stuck"]
+    assert not station.send("tx_unlock")["ok"]
+    monkeypatch.setattr(station.port.radio, "handle", handle)
+    station.clock.advance(0.11)
+    station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.core.lockout is not None
+    assert station.send("tx_unlock")["ok"]
+
+
+def test_simulated_guard_crash_latches_ptt_until_guard_reopens(station: Harness) -> None:
+    station.start_tx()
+    station.port.close()  # emulate descriptor loss without guard shutdown
+    assert station.port.radio.civ_keyed
+    station.core = station.new_core()
+    station.core.start()
+    assert not station.port.radio.civ_keyed
+    assert station.core.lockout is not None
+    assert not station.tx_request()["ok"]
+
+
+async def test_browser_ptt_needs_audio_and_keeps_other_tx_features_disabled(tmp_path: Path) -> None:
+    config = make_config(
+        tmp_path, ptt_line=PttLine.CIV, allow_transmit=True, lease_timeout_s=1.5, hard_limit_s=10
+    )
+    config = replace(
+        config,
+        radio=replace(config.radio, model="x6100"),
+        safety=replace(
+            config.safety, x6100_tx_ranges=((7_000_000, 7_300_000),), x6100_max_power_level=255
+        ),
+        audio=AudioConfig(AudioSourceKind.SYNTHETIC, None, tx_jitter_ms=0),
+    )
+    async with running_system(config) as system:
+        browser = await start_logged_in(system)
+        try:
+            page = await browser.get("/", headers=OURS)
+            assert 'data-x6100-sim-tx="on"' in await page.text()
+            async with browser.ws_connect("/ws", headers=OURS) as ws:
+                assert (await ask(ws, "set_mode", mode="U-D"))["ok"]
+                assert (await ask(ws, "tx_request"))["error"] == "audio_unavailable"
+                assert not system.harness.port.radio.civ_keyed
+                assert (await ask(ws, "set_frequency", hz=7_250_000))["ok"]
+                assert (await ask(ws, "tx_request", audio_ready=True))["error"] == "out_of_band"
+                assert (await ask(ws, "set_frequency", hz=7_074_000))["ok"]
+                audio = system.core.tx_audio
+                assert audio is not None
+                packet = HEADER.pack(FRAME_TX_AUDIO, CODEC_RAW, FRAME_SAMPLES, 1) + (
+                    b"\x01\x02" * FRAME_SAMPLES
+                )
+                await ws.send_bytes(packet)
+                await async_wait_for(lambda: audio.dropped > 0)
+                assert audio.played == 0
+                answer = await ask(ws, "tx_request", audio_ready=True)
+                assert answer["ok"], answer
+                assert system.harness.port.radio.civ_keyed
+                assert audio.active
+                await ws.send_bytes(packet)
+                await async_wait_for(lambda: audio.played > 0)
+                assert (await ask(ws, "atu_tune"))["error"] == "forbidden"
+                assert (await ask(ws, "ft8_transmit"))["error"] == "forbidden"
+            await async_wait_for(lambda: not system.harness.port.radio.civ_keyed)
+            assert not audio.active
+        finally:
+            await browser.close()
+
+
+def test_explicit_simulator_tx_config() -> None:
+    data = config_with(
+        radio={"model": "x6100", "ptt_line": "civ", "identity": "196100"},
+        safety={
+            "allow_transmit": True,
+            "lease_timeout_s": 1.5,
+            "hard_limit_s": 120,
+            "x6100_tx_ranges": [[7_000_000, 7_200_000]],
+            "x6100_max_power_level": 255,
+        },
+    )
+    config = parse_config(data)
+    assert config.safety.x6100_tx_ranges == ((7_000_000, 7_200_000),)
+    data["radio"].update(backend="hardware", port="/dev/serial/by-id/example", baudrate=19200)
+    with pytest.raises(ConfigError, match="allow_transmit"):
+        parse_config(data)
+
+
+def test_key_requires_setter_ack_even_if_readback_says_tx(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handle = station.port.radio.handle
+    key = build_frame(RADIO, CTRL, 0x1C, data=b"\x00\x01")
+
+    def omit_ack(message: bytes) -> bytes:
+        reply = handle(message)
+        return b"" if message == key else reply
+
+    monkeypatch.setattr(station.port.radio, "handle", omit_ack)
+    assert not station.tx_request()["ok"]
+    assert not station.port.radio.civ_keyed
+    assert not station.core.tx_active
