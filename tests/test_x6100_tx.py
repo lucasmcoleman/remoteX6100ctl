@@ -120,7 +120,9 @@ def test_high_swr_ends_after_two_consecutive_polls(station: Harness) -> None:
 def test_local_retune_ends_lease(station: Harness) -> None:
     station.start_tx()
     station.port.radio.frequency_hz = 7_300_000
-    station.core.poll()
+    for _ in range(3):
+        station.clock.advance(0.25)
+        station.core.poll()
     assert not station.port.radio.civ_keyed
     assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
 
@@ -299,8 +301,9 @@ def test_unusable_meter_reading_ends_lease(
         return b"" if reply == "missing" else bad
 
     monkeypatch.setattr(station.port.radio, "handle", spoil_meter)
-    station.clock.advance(0.25)
-    station.core.poll()
+    for _ in range(3):
+        station.clock.advance(0.25)
+        station.core.poll()
     assert not station.port.radio.civ_keyed
     assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
 
@@ -322,6 +325,50 @@ def test_swr_limit_outside_firmware_scale_is_rejected(level: int) -> None:
         parse_config(data)
     data["safety"]["x6100_swr_limit_level"] = 80
     assert parse_config(data).safety.x6100_swr_limit_level == 80
+
+
+def _count_queries(station: Harness, monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    """Record every CI-V message the guard sends to the simulated radio."""
+    handle = station.port.radio.handle
+    seen: list[bytes] = []
+
+    def counting(message: bytes) -> bytes:
+        seen.append(message)
+        return handle(message)
+
+    monkeypatch.setattr(station.port.radio, "handle", counting)
+    return seen
+
+
+def _poll(station: Harness) -> None:
+    station.clock.advance(0.25)
+    station.core.poll()
+
+
+@pytest.mark.parametrize("field", ["frequency_hz", "split"])
+def test_rotating_checks_detect_a_change_within_three_polls(station: Harness, field: str) -> None:
+    station.start_tx()
+    setattr(station.port.radio, field, 7_300_000 if field == "frequency_hz" else True)
+    for _ in range(3):
+        _poll(station)
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
+
+
+def test_keyed_poll_reads_tx_and_swr_every_time_within_four_queries(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.start_tx()
+    seen = _count_queries(station, monkeypatch)
+    tx = build_frame(RADIO, CTRL, 0x1C, data=b"\x00")
+    swr = build_frame(RADIO, CTRL, 0x15, data=b"\x12")
+    for _ in range(5):
+        seen.clear()
+        _poll(station)
+        assert station.port.radio.civ_keyed
+        assert tx in seen
+        assert swr in seen
+        assert len(seen) <= 4
 
 
 def _delay_replies(station: Harness, monkeypatch: pytest.MonkeyPatch, empty_reads: int) -> None:

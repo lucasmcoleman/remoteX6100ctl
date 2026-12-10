@@ -738,3 +738,14 @@ pending physical fail-safe and protocol validation. The same guard can retry a
 release after a recoverable link error, but a host-side stop hook cannot release
 the transmitter after loss of host or USB communication. See [the X6100
 profile](x6100.md) for documented CI-V behavior and bench acceptance blockers.
+
+### Keyed poll rotates the slow checks (2026-12-10)
+
+On hardware each CI-V query takes about 51 ms (58.5 ms worst), so seven queries
+per keyed poll took about 0.36 s against a 0.25 s poll interval. Lucas decided
+(#remotex6100ctl 39792, "Rotate the slow values"): while a lease is active, TX
+state and SWR are read on every poll, and split, frequency with data mode, and
+ALC are checked one per poll in turn. A poll is at most 4 queries. The cost is
+that a local retune or split change is noticed up to 3 polls later (about 0.75
+s plus a poll) instead of the next one. The preflight before the grant is
+unchanged and reads everything.

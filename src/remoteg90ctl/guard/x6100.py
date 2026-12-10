@@ -43,10 +43,23 @@ class TxTarget:
     mode: Mode
 
 
-def read_target(read: Read, safety: SafetyConfig) -> tuple[TxTarget | None, str]:
+SPLIT_DETAIL = "split state unavailable or split is on"
+
+
+def split_off(read: Read) -> bool:
+    """True only when the radio answers that split is off (one query)."""
     split = read(Command.SPLIT, b"", 1)
-    if split is None or split.body != b"\x00":
-        return None, "split state unavailable or split is on"
+    return split is not None and split.body == b"\x00"
+
+
+def read_target(read: Read, safety: SafetyConfig) -> tuple[TxTarget | None, str]:
+    if not split_off(read):
+        return None, SPLIT_DETAIL
+    return target_from_radio(read, safety)
+
+
+def target_from_radio(read: Read, safety: SafetyConfig) -> tuple[TxTarget | None, str]:
+    """The transmit target from frequency and data mode (two queries)."""
     frequency = read(Command.READ_FREQUENCY, b"", 5)
     mode_frame = read(Command.DATA_MODE, b"\x00", 4)
     if frequency is None or mode_frame is None:

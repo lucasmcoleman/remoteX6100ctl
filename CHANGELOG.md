@@ -44,6 +44,12 @@ section 11:
 - Guard-owned X6100 CI-V queries wait up to 0.1 s for a reply instead of reading
   once, so they work with a radio that answers after a delay. A silent radio
   still ends the lease and latches TX STUCK within about 0.7 s.
+- X6100 simulated transmit now reads TX state and SWR on every keyed poll and
+  rotates the slower checks (split, then frequency and data mode, then ALC), one
+  per poll, so a poll is at most 4 queries and fits the 0.25 s interval at the
+  measured 51 ms per query (Lucas, 2026-12-10). A local retune, a split change
+  or an unreadable ALC value is noticed within 3 polls (up to about 0.75 s)
+  instead of one; the first poll after a grant checks split.
 
 ## [0.10.1rc1] — 2026-12-01
 

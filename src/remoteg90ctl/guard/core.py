@@ -205,6 +205,7 @@ class GuardCore:
         self._civ_target: x6100.TxTarget | None = None
         self._civ_poll_at = 0.0
         self._civ_swr_high = 0
+        self._civ_phase = 0
         self._civ_stuck = False
         self._civ_retry_at = 0.0
         self._civ_retry_until = 0.0
@@ -636,6 +637,7 @@ class GuardCore:
             self._end_lease(EndReason.SHUTDOWN)
             return self._refuse_tx(request, ErrorCode.TX_BLOCKED, "guard is shutting down")
         self._civ_swr_high = 0
+        self._civ_phase = 0
         self._civ_poll_at = self._clock()
         return None
 
@@ -1251,17 +1253,32 @@ class GuardCore:
                 self._civ_local_tx = local_tx
                 self._events.append(event("local_tx", active=local_tx))
             return
-        target, detail = x6100.read_target(self._read_civ_safety, self._safety)
-        if (
-            target is None
-            or target != self._civ_target
-            or x6100.tx_status(self._read_civ_safety) is not True
-        ):
-            self._end_lease(EndReason.TX_INTERLOCK, detail=detail or "TX target or state changed")
+        self._poll_civ_keyed()
+
+    def _poll_civ_keyed(self) -> None:
+        # Keyed poll (decision of 2026-12-10): TX state and SWR on every poll; the
+        # slower checks rotate, one per poll, so a poll stays within 4 queries.
+        if x6100.tx_status(self._read_civ_safety) is not True:
+            self._end_lease(EndReason.TX_INTERLOCK, detail="TX target or state changed")
             return
         swr = x6100.raw_level(self._read_civ_safety, Command.READ_METER, x6100.SWR)
-        alc = x6100.raw_level(self._read_civ_safety, Command.READ_METER, x6100.ALC)
-        if swr is None or alc is None:
+        if swr is None:
+            self._end_lease(EndReason.TX_INTERLOCK, detail="TX meter data unavailable")
+            return
+        phase = self._civ_phase
+        self._civ_phase = (phase + 1) % 3
+        if phase == 0:
+            if not x6100.split_off(self._read_civ_safety):
+                self._end_lease(EndReason.TX_INTERLOCK, detail=x6100.SPLIT_DETAIL)
+                return
+        elif phase == 1:
+            target, detail = x6100.target_from_radio(self._read_civ_safety, self._safety)
+            if target is None or target != self._civ_target:
+                self._end_lease(
+                    EndReason.TX_INTERLOCK, detail=detail or "TX target or state changed"
+                )
+                return
+        elif x6100.raw_level(self._read_civ_safety, Command.READ_METER, x6100.ALC) is None:
             self._end_lease(EndReason.TX_INTERLOCK, detail="TX meter data unavailable")
             return
         high = swr > self._safety.x6100_swr_limit_level
