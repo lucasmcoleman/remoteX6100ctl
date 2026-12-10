@@ -81,6 +81,12 @@ MAX_SOURCE_LENGTH = 200
 # happens while opening the port, never during a transmission.
 IDENTITY_TIMEOUT_S = 1.0
 _IDENTITY_POLL_S = 0.01
+# How long a guard-owned X6100 CI-V query waits for its reply. A real radio
+# answers after the frame and its own processing time, not on the same read, so
+# the guard polls until the reply, an NG or this deadline. A poll makes at most
+# seven queries, so a silent link delays the lease watchdog by at most
+# 7 x 0.1 s = 0.7 s, inside the 1.5 s lease timeout the X6100 profile requires.
+CIV_QUERY_TIMEOUT_S = 0.1
 # Stored history ending later than "now" by more than this means the wall clock
 # went back since it was written (D31); the window is then treated as full.
 _CLOCK_TOLERANCE_S = 5.0
@@ -223,6 +229,7 @@ class GuardCore:
         self._lockout_unsaved = False
         self._events: list[Message] = []
         self._identity_timeout_s = identity_timeout_s
+        self._civ_ng = False
         self._identity = IdentityState.NOT_CHECKED
         self._identity_detail = "port not open"
         self._identity_reply: bytes | None = None
@@ -1121,6 +1128,7 @@ class GuardCore:
         if item.to_address == self._radio.controller_address:
             if self._civ_expected is not None:
                 if item.is_ng:
+                    self._civ_ng = True
                     return
                 command, prefix, length = self._civ_expected
                 if (
@@ -1136,12 +1144,12 @@ class GuardCore:
         self._events.append(event("civ_rx", frame=raw.hex()))
 
     def _read_civ_safety(self, command: Command, prefix: bytes, length: int) -> Frame | None:
-        """One guard-owned query against the in-process simulator's immediate replies."""
+        """One guard-owned query, sent with the profile addresses."""
         request = Frame(self._radio.radio_address, self._radio.controller_address, command, prefix)
-        return self._civ_sim_query(request, (command, prefix, length))
+        return self._civ_query(request, (command, prefix, length))
 
-    def _civ_sim_query(self, request: Frame, expected: tuple[int, bytes, int]) -> Frame | None:
-        # This synchronous transaction is only suitable for the in-process simulator.
+    def _civ_query(self, request: Frame, expected: tuple[int, bytes, int]) -> Frame | None:
+        """One guard-owned transaction: the matching reply, or None after NG or the deadline."""
         port = self._port
         if not self._civ_tx or port is None:
             return None
@@ -1150,11 +1158,20 @@ class GuardCore:
             return None
         frame = request.to_bytes()
         self._civ_reply = None
+        self._civ_ng = False
         self._civ_expected = expected
         try:
             port.write(frame)
             self._expected_echo = frame
-            self._read_port()
+            deadline = time.monotonic() + CIV_QUERY_TIMEOUT_S
+            while True:
+                self._read_port()
+                if self._civ_reply is not None or self._civ_ng or self._port is not port:
+                    break
+                if time.monotonic() >= deadline:
+                    logger.warning("civ_query_timeout", extra=kv(frame=frame.hex()))
+                    break
+                time.sleep(_IDENTITY_POLL_S)
             return self._civ_reply
         except PortLostError as exc:
             self._port_lost(str(exc))
@@ -1177,7 +1194,7 @@ class GuardCore:
             Command.TX_CONTROL,
             x6100.PTT + bytes((int(active),)),
         )
-        ack = self._civ_sim_query(request, (REPLY_OK, b"", 0))
+        ack = self._civ_query(request, (REPLY_OK, b"", 0))
         status = x6100.tx_status(self._read_civ_safety)
         return status is active and (not active or ack is not None)
 

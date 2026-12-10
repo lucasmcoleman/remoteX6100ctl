@@ -31,6 +31,9 @@ section 11:
   RX is confirmed and the operator unlocks. ATU tuning remains disabled.
 - A missing or non-BCD SWR or ALC reading during simulated TX ends the lease;
   tests now cover both, a configurable SWR limit, and a single high reading.
+- Guard-owned X6100 CI-V queries wait up to 0.1 s for a reply instead of reading
+  once, so they work with a radio that answers after a delay. A silent radio
+  still ends the lease and latches TX STUCK within about 0.7 s.
 
 ## [0.10.1rc1] — 2026-12-01
 

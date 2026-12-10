@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Phase-one CI-V safety tests, with a simulated port only."""
 
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from remoteg90ctl.config import (
     PttLine,
     parse_config,
 )
-from remoteg90ctl.guard.core import GuardCore
+from remoteg90ctl.guard.core import CIV_QUERY_TIMEOUT_S, GuardCore
 from remoteg90ctl.serial_port import INACTIVE
 from remoteg90ctl.server.audio_service import FRAME_TX_AUDIO, HEADER
 from remoteg90ctl.server.tx_audio import CODEC_RAW, FRAME_SAMPLES
@@ -320,3 +321,60 @@ def test_swr_limit_outside_firmware_scale_is_rejected(level: int) -> None:
         parse_config(data)
     data["safety"]["x6100_swr_limit_level"] = 80
     assert parse_config(data).safety.x6100_swr_limit_level == 80
+
+
+def _delay_replies(station: Harness, monkeypatch: pytest.MonkeyPatch, empty_reads: int) -> None:
+    """Hold back whatever the radio sends for ``empty_reads`` reads, like a slow link."""
+    read = station.port.read_available
+    held = bytearray()
+    waiting = 0
+
+    def slow_read() -> bytes:
+        nonlocal waiting
+        held.extend(read())
+        if not held:
+            return b""
+        if waiting < empty_reads:
+            waiting += 1
+            return b""
+        waiting = 0
+        data = bytes(held)
+        held.clear()
+        return data
+
+    monkeypatch.setattr(station.port, "read_available", slow_read)
+
+
+def test_guard_queries_wait_for_a_late_reply(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _delay_replies(station, monkeypatch, empty_reads=3)
+    station.start_tx()
+    assert station.port.radio.civ_keyed
+    station.clock.advance(0.25)
+    station.core.poll()
+    assert station.port.radio.civ_keyed
+    assert station.core.tx_active
+
+
+def test_silent_radio_latches_tx_stuck_within_the_query_budget(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.start_tx()
+    handle = station.port.radio.handle
+    release = build_frame(RADIO, CTRL, 0x1C, data=b"\x00\x00")
+
+    def silent_except_release(message: bytes) -> bytes:
+        return handle(message) if message == release else b""
+
+    monkeypatch.setattr(station.port.radio, "handle", silent_except_release)
+    station.clock.advance(0.25)
+    started = time.monotonic()
+    station.core.poll()
+    elapsed = time.monotonic() - started
+    assert not station.core.tx_active
+    # The release can't be confirmed either, so the guard latches TX STUCK.
+    assert station.tx_events("tx_end")[-1]["reason"] == "tx_stuck"
+    assert station.core.status()["tx_stuck"]
+    # Each unanswered query costs one timeout: the target read, then the release check.
+    assert elapsed < 7 * CIV_QUERY_TIMEOUT_S + 0.5
