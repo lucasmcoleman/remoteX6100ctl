@@ -2,6 +2,7 @@
 """Phase-one CI-V safety tests, with a simulated port only."""
 
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from remoteg90ctl.config import (
     PttLine,
     parse_config,
 )
-from remoteg90ctl.guard.core import CIV_QUERY_TIMEOUT_S, GuardCore
+from remoteg90ctl.guard.core import CIV_QUERY_TIMEOUT_S, GuardCore, PortState
 from remoteg90ctl.serial_port import INACTIVE
 from remoteg90ctl.server.audio_service import FRAME_TX_AUDIO, HEADER
 from remoteg90ctl.server.tx_audio import CODEC_RAW, FRAME_SAMPLES
@@ -378,3 +379,57 @@ def test_silent_radio_latches_tx_stuck_within_the_query_budget(
     assert station.core.status()["tx_stuck"]
     # Each unanswered query costs one timeout: the target read, then the release check.
     assert elapsed < 7 * CIV_QUERY_TIMEOUT_S + 0.5
+
+
+def _ignore_release(station: Harness, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Make the radio ignore release frames; the returned function undoes it."""
+    handle = station.port.radio.handle
+    release = build_frame(RADIO, CTRL, 0x1C, data=b"\x00\x00")
+
+    def ignore(message: bytes) -> bytes:
+        return b"" if message == release else handle(message)
+
+    monkeypatch.setattr(station.port.radio, "handle", ignore)
+    return lambda: monkeypatch.setattr(station.port.radio, "handle", handle)
+
+
+def test_release_retries_continue_after_the_fast_window(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease = station.start_tx()
+    restore = _ignore_release(station, monkeypatch)
+    assert not station.send("tx_release", lease=lease)["ok"]
+    for _ in range(30):  # 30 s of refused releases, well past the 2 s fast window
+        station.clock.advance(1.0)
+        station.core.poll()
+    assert station.port.radio.civ_keyed
+    restore()
+    station.clock.advance(1.0)
+    station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_release_confirmed")
+    # Confirming receive does not clear the lockout: the operator still unlocks.
+    assert station.core.status()["tx_stuck"]
+    assert station.send("tx_unlock")["ok"]
+
+
+def test_release_retries_resume_after_port_loss_and_reopen(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease = station.start_tx()
+    restore = _ignore_release(station, monkeypatch)
+    assert not station.send("tx_release", lease=lease)["ok"]
+    station.port.disconnect()
+    for _ in range(5):
+        station.clock.advance(1.0)
+        station.core.poll()
+    assert station.core.port_state is PortState.LOST
+    assert not station.tx_events("tx_release_confirmed")
+    restore()
+    station.port.reconnect()
+    assert station.send("port_open")["ok"]
+    for _ in range(5):
+        station.clock.advance(1.0)
+        station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_release_confirmed")

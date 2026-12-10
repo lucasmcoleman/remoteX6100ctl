@@ -87,6 +87,13 @@ _IDENTITY_POLL_S = 0.01
 # seven queries, so a silent link delays the lease watchdog by at most
 # 7 x 0.1 s = 0.7 s, inside the 1.5 s lease timeout the X6100 profile requires.
 CIV_QUERY_TIMEOUT_S = 0.1
+# An unconfirmed X6100 release is retried every 0.1 s for the first 2 s, then
+# every second until the radio confirms receive. Retries while the port is
+# closed or the radio's identity is unconfirmed send nothing; they resume once
+# communication returns. Confirming receive does not clear the TX STUCK lockout.
+CIV_RELEASE_FAST_RETRY_S = 0.1
+CIV_RELEASE_FAST_WINDOW_S = 2.0
+CIV_RELEASE_RETRY_S = 1.0
 # Stored history ending later than "now" by more than this means the wall clock
 # went back since it was written (D31); the window is then treated as full.
 _CLOCK_TOLERANCE_S = 5.0
@@ -201,6 +208,7 @@ class GuardCore:
         self._civ_stuck = False
         self._civ_retry_at = 0.0
         self._civ_retry_until = 0.0
+        self._civ_release_pending = False
         self._civ_local_tx: bool | None = None
         self._civ_reply: Frame | None = None
         self._civ_expected: tuple[int, bytes, int] | None = None
@@ -822,6 +830,7 @@ class GuardCore:
         self._lockout = None
         self._civ_stuck = False
         self._civ_retry_until = 0.0
+        self._civ_release_pending = False
         self._lockout_unsaved = False
         self._write_marker(tx_active=False)
         self._log_tx("tx_unlock", previous_reason=previous.reason, locked_since=previous.since)
@@ -1202,9 +1211,10 @@ class GuardCore:
         if self._set_civ_ptt(False):
             return
         self._civ_stuck = True
+        self._civ_release_pending = True
         now = self._clock()
-        self._civ_retry_at = now + 0.1
-        self._civ_retry_until = now + 2
+        self._civ_retry_at = now + CIV_RELEASE_FAST_RETRY_S
+        self._civ_retry_until = now + CIV_RELEASE_FAST_WINDOW_S
         self._lockout = Lockout(x6100.TX_STUCK, self._txlog.timestamp())
         self._lockout_unsaved = not self._persist_lockout(self._lockout)
         self._log_tx("lockout", reason=x6100.TX_STUCK)
@@ -1215,11 +1225,16 @@ class GuardCore:
         now = self._clock()
         if not self._civ_tx:
             return
-        if self._civ_stuck and self._civ_retry_at <= now <= self._civ_retry_until:
-            self._civ_retry_at = now + 0.1
+        if self._civ_release_pending and now >= self._civ_retry_at:
+            fast = now <= self._civ_retry_until
+            interval = CIV_RELEASE_FAST_RETRY_S if fast else CIV_RELEASE_RETRY_S
+            self._civ_retry_at = now + interval
             if self._set_civ_ptt(False):
+                self._civ_release_pending = False
                 self._civ_retry_until = 0.0
                 self._write_marker(tx_active=False)
+                self._log_tx("tx_release_confirmed")
+                logger.warning("x6100_release_confirmed")
         if now < self._civ_poll_at:
             return
         self._civ_poll_at = now + x6100.POLL_INTERVAL_S
