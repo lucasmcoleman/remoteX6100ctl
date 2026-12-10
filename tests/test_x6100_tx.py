@@ -25,8 +25,7 @@ from test_config import config_with
 from test_web import OURS, ask, start_logged_in
 
 
-@pytest.fixture
-def station(tmp_path: Path) -> Harness:
+def make_station(tmp_path: Path, **safety: object) -> Harness:
     config = make_config(
         tmp_path, ptt_line=PttLine.CIV, allow_transmit=True, lease_timeout_s=1.5, hard_limit_s=2
     )
@@ -34,7 +33,10 @@ def station(tmp_path: Path) -> Harness:
         config,
         radio=replace(config.radio, model="x6100"),
         safety=replace(
-            config.safety, x6100_tx_ranges=((7_000_000, 7_300_000),), x6100_max_power_level=25
+            config.safety,
+            x6100_tx_ranges=((7_000_000, 7_300_000),),
+            x6100_max_power_level=25,
+            **safety,
         ),
     )
     harness = Harness(config)
@@ -42,6 +44,11 @@ def station(tmp_path: Path) -> Harness:
     harness.port.radio.data_mode = True
     harness.core.start()
     return harness
+
+
+@pytest.fixture
+def station(tmp_path: Path) -> Harness:
+    return make_station(tmp_path)
 
 
 @pytest.mark.parametrize("end", ["release", "disconnect", "shutdown", "expiry", "limit"])
@@ -245,3 +252,71 @@ def test_key_requires_setter_ack_even_if_readback_says_tx(
     assert not station.tx_request()["ok"]
     assert not station.port.radio.civ_keyed
     assert not station.core.tx_active
+
+
+def test_swr_limit_is_configurable(tmp_path: Path) -> None:
+    station = make_station(tmp_path, x6100_swr_limit_level=80)
+    station.start_tx()
+    station.port.radio.swr_meter = 80  # 2.0:1 is at the limit, not above it
+    for _ in range(3):
+        station.clock.advance(0.25)
+        station.core.poll()
+    assert station.port.radio.civ_keyed
+    station.port.radio.swr_meter = 81
+    station.clock.advance(0.25)
+    station.core.poll()
+    assert station.port.radio.civ_keyed
+    station.clock.advance(0.25)
+    station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_end")[-1]["reason"] == "high_swr"
+
+
+def test_one_high_swr_reading_between_normal_ones_keeps_the_lease(station: Harness) -> None:
+    station.start_tx()
+    for level in (121, 0, 121, 0):
+        station.port.radio.swr_meter = level
+        station.clock.advance(0.25)
+        station.core.poll()
+    assert station.port.radio.civ_keyed
+
+
+@pytest.mark.parametrize("sub", [0x12, 0x13])
+@pytest.mark.parametrize("reply", ["missing", "not_bcd"])
+def test_unusable_meter_reading_ends_lease(
+    station: Harness, monkeypatch: pytest.MonkeyPatch, sub: int, reply: str
+) -> None:
+    station.start_tx()
+    handle = station.port.radio.handle
+    query = build_frame(RADIO, CTRL, 0x15, data=bytes((sub,)))
+    bad = build_frame(CTRL, RADIO, 0x15, data=bytes((sub, 0x0F, 0xFF)))
+
+    def spoil_meter(message: bytes) -> bytes:
+        if message != query:
+            return handle(message)
+        return b"" if reply == "missing" else bad
+
+    monkeypatch.setattr(station.port.radio, "handle", spoil_meter)
+    station.clock.advance(0.25)
+    station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
+
+
+@pytest.mark.parametrize("level", [47, 121])
+def test_swr_limit_outside_firmware_scale_is_rejected(level: int) -> None:
+    data = config_with(
+        radio={"model": "x6100", "ptt_line": "civ", "identity": "196100"},
+        safety={
+            "allow_transmit": True,
+            "lease_timeout_s": 1.5,
+            "hard_limit_s": 120,
+            "x6100_tx_ranges": [[7_000_000, 7_200_000]],
+            "x6100_max_power_level": 255,
+            "x6100_swr_limit_level": level,
+        },
+    )
+    with pytest.raises(ConfigError, match="x6100_swr_limit_level"):
+        parse_config(data)
+    data["safety"]["x6100_swr_limit_level"] = 80
+    assert parse_config(data).safety.x6100_swr_limit_level == 80

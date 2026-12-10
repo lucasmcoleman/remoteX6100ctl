@@ -20,12 +20,17 @@ section 11:
 - Experimental X6100 receive-only profile with browser CAT, HF and 6 m tuning,
   raw signal level, and optional USB receive audio.
 - Opt-in X6100 PTT simulation with browser audio to an in-memory sink.
+- `safety.x6100_swr_limit_level` sets the raw SWR level that counts as high,
+  from 48 (1.5:1) to 120 (3.0:1, the default), on the firmware note's scale.
+- `docs/x6100.md` records the first dummy-load bench results on a real X6100.
 
 ### Safety
 
 - X6100 hardware remains receive-only. The simulator requires confirmed CI-V key and release,
   a client lease, and verified simulated TX settings. A failed release locks TX until
   RX is confirmed and the operator unlocks. ATU tuning remains disabled.
+- A missing or non-BCD SWR or ALC reading during simulated TX ends the lease;
+  tests now cover both, a configurable SWR limit, and a single high reading.
 
 ## [0.10.1rc1] — 2026-12-01
 

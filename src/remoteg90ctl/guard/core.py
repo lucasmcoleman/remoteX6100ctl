@@ -1226,7 +1226,8 @@ class GuardCore:
         if swr is None or alc is None:
             self._end_lease(EndReason.TX_INTERLOCK, detail="TX meter data unavailable")
             return
-        self._civ_swr_high = self._civ_swr_high + 1 if swr > 120 else 0
+        high = swr > self._safety.x6100_swr_limit_level
+        self._civ_swr_high = self._civ_swr_high + 1 if high else 0
         if self._civ_swr_high >= 2:
             self._end_lease(EndReason.HIGH_SWR)
 

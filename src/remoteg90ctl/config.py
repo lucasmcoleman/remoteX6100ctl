@@ -62,6 +62,9 @@ class Backend(StrEnum):
 
 
 RadioModel = Literal["g90", "x6100"]
+# The X6100 SWR scale points from the firmware note (1.5:1 and 3.0:1).
+X6100_SWR_LIMIT_MIN = 48
+X6100_SWR_LIMIT_MAX = 120
 
 
 class PttLine(StrEnum):
@@ -112,6 +115,9 @@ class SafetyConfig:
     # Explicit limits for the X6100 simulator. Raw power levels have no watts calibration.
     x6100_tx_ranges: tuple[tuple[int, int], ...] = ()
     x6100_max_power_level: int | None = None
+    # Raw SWR meter level (15 12) that counts as high. The X6100 firmware note
+    # scales 0, 48, 80 and 120 as 1.0, 1.5, 2.0 and 3.0:1; 120 is the default.
+    x6100_swr_limit_level: int = X6100_SWR_LIMIT_MAX
 
 
 def x6100_sim_tx_enabled(radio: RadioConfig, safety: SafetyConfig) -> bool:
@@ -813,6 +819,13 @@ def _parse_safety(s: _Section) -> SafetyConfig | None:
     max_level = s.integer("x6100_max_power_level", required=False)
     if max_level is not None and not 0 <= max_level <= 255:
         s.error("x6100_max_power_level", "must be between 0 and 255")
+    swr_limit = s.integer("x6100_swr_limit_level", required=False)
+    if swr_limit is not None and not X6100_SWR_LIMIT_MIN <= swr_limit <= X6100_SWR_LIMIT_MAX:
+        s.error(
+            "x6100_swr_limit_level",
+            f"must be between {X6100_SWR_LIMIT_MIN} (1.5:1) and {X6100_SWR_LIMIT_MAX} (3.0:1)",
+        )
+        swr_limit = None
     s.check_unknown()
     if (
         renew is None
@@ -833,6 +846,7 @@ def _parse_safety(s: _Section) -> SafetyConfig | None:
         max_rf_power_w,
         ranges,
         max_level,
+        X6100_SWR_LIMIT_MAX if swr_limit is None else swr_limit,
     )
 
 
