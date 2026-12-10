@@ -26,6 +26,9 @@ section 11:
 
 ### Safety
 
+- A browser transmit request on an X6100 hardware backend is refused without the
+  load or antenna confirmation (as for the G90) and without browser audio; the
+  simulator path is unchanged. Not yet validated on the radio.
 - X6100 hardware remains receive-only. The simulator requires confirmed CI-V key and release,
   a client lease, and verified simulated TX settings. A failed release locks TX until
   RX is confirmed and the operator unlocks. ATU tuning remains disabled.

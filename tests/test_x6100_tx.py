@@ -472,3 +472,49 @@ def test_clean_start_never_releases_a_local_transmission(station: Harness) -> No
         station.core.poll()
     assert station.port.radio.local_tx  # the guard sent no release
     assert not station.tx_request()["ok"]
+
+
+async def test_hardware_browser_tx_needs_confirmation_and_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocker 5: an X6100 on hardware asks for the load or antenna, then audio.
+
+    The web permission gate refuses every X6100 hardware transmit today; it is lifted
+    here so the request-level gates behind it are tested for when it opens.
+    """
+    config = make_config(
+        tmp_path,
+        backend=Backend.HARDWARE,
+        ptt_line=PttLine.CIV,
+        allow_transmit=True,
+        lease_timeout_s=1.5,
+        hard_limit_s=10,
+    )
+    config = replace(
+        config,
+        radio=replace(config.radio, model="x6100"),
+        safety=replace(
+            config.safety, x6100_tx_ranges=((7_000_000, 7_300_000),), x6100_max_power_level=255
+        ),
+        audio=AudioConfig(AudioSourceKind.SYNTHETIC, None, tx_jitter_ms=0),
+    )
+    async with running_system(config) as system:
+        browser = await start_logged_in(system)
+        try:
+            page = await browser.get("/", headers=OURS)
+            assert 'data-x6100-sim-tx="on"' not in await page.text()
+            async with browser.ws_connect("/ws", headers=OURS) as ws:
+                assert (await ask(ws, "tx_request", antenna_confirmed=True))["error"] == "forbidden"
+                monkeypatch.setattr(system.core, "permission_refusal", lambda *_: None)
+                assert (await ask(ws, "tx_request"))["error"] == "dummy_load_required"
+                answer = await ask(ws, "tx_request", audio_ready=True)
+                assert answer["error"] == "dummy_load_required"
+                answer = await ask(ws, "tx_request", antenna_confirmed=True)
+                assert answer["error"] == "audio_unavailable"
+                # Both given: every later gate still refuses hardware X6100 keying.
+                answer = await ask(ws, "tx_request", antenna_confirmed=True, audio_ready=True)
+                assert answer["error"] not in ("dummy_load_required", "audio_unavailable")
+                assert not answer["ok"]
+                assert not system.harness.port.radio.civ_keyed
+        finally:
+            await browser.close()

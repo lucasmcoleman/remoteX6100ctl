@@ -963,6 +963,15 @@ class ServerCore:
                 DUMMY_LOAD_REQUIRED,
                 "transmitting on hardware requires confirming a dummy load is connected",
             )
+        if (
+            web
+            and self.receive_only
+            and self._config.radio.backend is Backend.HARDWARE
+            and request.fields.get("audio_ready") is not True
+        ):
+            # An X6100 on hardware needs the same load or antenna confirmation as
+            # the G90 (checked above) and, like the simulator, browser audio.
+            return error(request.id, AUDIO_UNAVAILABLE, "X6100 transmit needs browser audio")
         if self._tx is not None or self._tx_starting:
             return error(request.id, TX_BUSY, "a transmission is already active")
         # From here to the end of the check after the grant nothing may retune

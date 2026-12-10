@@ -3291,7 +3291,9 @@ function installTxControls(connection) {
             return; // released while the microphone was opening
         txRequestId = connection.send("tx_request", X6100_SIM_TX
             ? { audio_ready: tx.ready }
-            : { antenna_confirmed: true });
+            : X6100_RECEIVE
+                ? { audio_ready: tx.ready, antenna_confirmed: true } // hardware X6100: audio and the load or antenna dialog
+                : { antenna_confirmed: true });
     };
     const release = () => {
         held = false;
