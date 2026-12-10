@@ -1229,6 +1229,12 @@ class GuardCore:
             fast = now <= self._civ_retry_until
             interval = CIV_RELEASE_FAST_RETRY_S if fast else CIV_RELEASE_RETRY_S
             self._civ_retry_at = now + interval
+            port = self._port
+            if not fast and port is not None and self._identity is IdentityState.NO_REPLY:
+                # The identity reply was missed (for example a slow radio at
+                # startup after a crash mid-TX). Ask again so the release can
+                # go out; a mismatched identity is never retried.
+                self._check_identity(port)
             if self._set_civ_ptt(False):
                 self._civ_release_pending = False
                 self._civ_retry_until = 0.0

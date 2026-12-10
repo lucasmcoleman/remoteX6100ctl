@@ -31,6 +31,9 @@ section 11:
   RX is confirmed and the operator unlocks. ATU tuning remains disabled.
 - A missing or non-BCD SWR or ALC reading during simulated TX ends the lease;
   tests now cover both, a configurable SWR limit, and a single high reading.
+- After a crash mid-TX, a missed identity reply no longer blocks the startup
+  release: the guard asks for the identity again every second until it can
+  release. A mismatched identity is never retried.
 - An unconfirmed X6100 release is now retried until the radio confirms receive:
   every 0.1 s for 2 s, then every second. Retries resume after the port is lost
   and reopened. Confirming receive leaves the TX STUCK lockout for the operator

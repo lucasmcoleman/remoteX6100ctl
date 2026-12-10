@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from guard_helpers import CTRL, RADIO, Harness, make_config
-from remoteg90ctl.civ import build_frame
+from remoteg90ctl.civ import build_frame, read_xiegu_id_request
 from remoteg90ctl.config import (
     AudioConfig,
     AudioSourceKind,
@@ -433,3 +433,42 @@ def test_release_retries_resume_after_port_loss_and_reopen(
         station.core.poll()
     assert not station.port.radio.civ_keyed
     assert station.tx_events("tx_release_confirmed")
+
+
+def test_startup_release_waits_for_a_late_identity_reply(
+    station: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.start_tx()
+    station.port.close()  # guard crash while keyed
+    assert station.port.radio.civ_keyed
+    handle = station.port.radio.handle
+    identity = read_xiegu_id_request(RADIO, CTRL)
+
+    def mute_identity(message: bytes) -> bytes:
+        return b"" if message == identity else handle(message)
+
+    monkeypatch.setattr(station.port.radio, "handle", mute_identity)
+    station.core = station.new_core()
+    station.core.start()
+    # No identity yet, so the release can't be sent: still keyed, TX locked.
+    assert station.port.radio.civ_keyed
+    assert station.core.status()["tx_stuck"]
+    monkeypatch.setattr(station.port.radio, "handle", handle)
+    for _ in range(4):
+        station.clock.advance(1.0)
+        station.core.poll()
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_release_confirmed")
+    assert station.core.lockout is not None
+
+
+def test_clean_start_never_releases_a_local_transmission(station: Harness) -> None:
+    station.core.shutdown(clean=True)
+    station.port.radio.local_tx = True  # the operator is transmitting at the radio
+    station.core = station.new_core()
+    station.core.start()
+    for _ in range(3):
+        station.clock.advance(1.0)
+        station.core.poll()
+    assert station.port.radio.local_tx  # the guard sent no release
+    assert not station.tx_request()["ok"]
