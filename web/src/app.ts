@@ -3470,7 +3470,7 @@ function installTxControls(connection: Connection): void {
   const press = async (): Promise<void> => {
     if (pttGate.blocked()) return;
     if (scanGate.running()) {
-      pttGate.held = false;
+      pttGate.release();
       scanGate.stopForTx("PTT");
       return;
     }
@@ -3478,7 +3478,7 @@ function installTxControls(connection: Connection): void {
     await pttGate.press();
   };
   const release = (): void => {
-    pttGate.held = false;
+    pttGate.release();
     if (lease !== null || tx.sending) end("");
   };
   txGate.busy = () => calling || pttGate.held || lease !== null || tx.sending;
@@ -3536,6 +3536,7 @@ function installTxControls(connection: Connection): void {
       stopCall("Automatic call stopped: an FT8 band scan is running");
       return;
     }
+    pttGate.release(); // a PTT press still opening the microphone must not send too
     pttGate.held = true;
     tx.startReplay(recorded); // played only once the lease is granted (tx.sending)
     txRequestId = connection.send("tx_request", { antenna_confirmed: true });

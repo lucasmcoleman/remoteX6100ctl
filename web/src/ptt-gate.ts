@@ -39,12 +39,18 @@ export interface PttGate {
   confirmAntenna(then: string): boolean;
   /** A press that has passed the page's scan and call handling. */
   press(): Promise<void>;
+  /** Ends the hold and makes any press still opening the microphone stale. */
   release(): void;
 }
 
 export function createPttGate(deps: PttGateDeps): PttGate {
   const { flags } = deps;
   const hardwareX6100 = flags.x6100Receive && !flags.x6100SimTx;
+  // Each press and release takes a new number. A press whose microphone opens
+  // (or fails) after a newer press or release is stale and does nothing:
+  // press, release, press again before the first microphone opened must send
+  // one tx_request, not two (codex review, job 3095 thread 55).
+  let generation = 0;
   const gate: PttGate = {
     held: false,
     // The simulator needs no confirmation of the antenna.
@@ -65,14 +71,17 @@ export function createPttGate(deps: PttGateDeps): PttGate {
         return;
       }
       gate.held = true;
+      const mine = ++generation;
       try {
         await deps.prepareMic();
       } catch {
+        if (mine !== generation) return; // a newer press or release owns the hold
         gate.held = false;
         deps.showError(MIC_ERROR);
         return;
       }
-      if (!gate.held) return; // released while the microphone was opening
+      // Released, or pressed again, while the microphone was opening.
+      if (mine !== generation || !gate.held) return;
       deps.send(
         flags.x6100SimTx
           ? { audio_ready: deps.audioReady() }
@@ -82,6 +91,7 @@ export function createPttGate(deps: PttGateDeps): PttGate {
       );
     },
     release(): void {
+      generation += 1;
       gate.held = false;
     },
   };

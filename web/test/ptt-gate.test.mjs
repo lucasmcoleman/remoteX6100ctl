@@ -141,3 +141,80 @@ test("hardware X6100 stays a no-op unless hardwareTxEnabled", async () => {
   assert.equal(rig(SIM).gate.blocked(), false);
   assert.equal(rig(OTHER).gate.blocked(), false);
 });
+
+
+// Press A, release, press B before A's microphone opened (codex review, job
+// 3095 thread 55): only the newest press may send, whatever order the
+// microphone openings finish in, and a stale failure must not clear it.
+function racingRig() {
+  const log = { sent: [], errors: [] };
+  const pending = [];
+  const gate = createPttGate({
+    flags: OTHER,
+    confirm: () => true,
+    onAir: () => "14.074 MHz, 5 W",
+    prepareMic: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+    send: (payload) => log.sent.push(payload),
+    showError: (message) => log.errors.push(message),
+    audioReady: () => true,
+  });
+  gate.confirmed = true;
+  return { gate, log, pending };
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("release and press again: the first microphone opening late sends nothing", async () => {
+  const { gate, log, pending } = racingRig();
+  const a = gate.press();
+  gate.release();
+  const b = gate.press();
+  pending[0].resolve();
+  await a;
+  await tick();
+  assert.deepEqual(log.sent, []);
+  assert.equal(gate.held, true);
+  pending[1].resolve();
+  await b;
+  assert.equal(log.sent.length, 1);
+});
+
+test("release and press again: microphones opening out of order still send once", async () => {
+  const { gate, log, pending } = racingRig();
+  const a = gate.press();
+  gate.release();
+  const b = gate.press();
+  pending[1].resolve();
+  await b;
+  pending[0].resolve();
+  await a;
+  assert.equal(log.sent.length, 1);
+});
+
+test("a stale microphone failure neither clears the newer press nor shows an error", async () => {
+  const { gate, log, pending } = racingRig();
+  const a = gate.press();
+  gate.release();
+  const b = gate.press();
+  pending[0].reject(new Error("denied"));
+  await a;
+  assert.deepEqual(log.errors, []);
+  assert.equal(gate.held, true);
+  pending[1].resolve();
+  await b;
+  assert.equal(log.sent.length, 1);
+});
+
+test("the newest press failing still reports the error", async () => {
+  const { gate, log, pending } = racingRig();
+  const a = gate.press();
+  gate.release();
+  const b = gate.press();
+  pending[1].reject(new Error("denied"));
+  await b;
+  assert.deepEqual(log.errors, [MIC_ERROR]);
+  assert.equal(gate.held, false);
+  pending[0].resolve();
+  await a;
+  assert.deepEqual(log.sent, []);
+});

@@ -3269,7 +3269,7 @@ function installTxControls(connection) {
         if (pttGate.blocked())
             return;
         if (scanGate.running()) {
-            pttGate.held = false;
+            pttGate.release();
             scanGate.stopForTx("PTT");
             return;
         }
@@ -3278,7 +3278,7 @@ function installTxControls(connection) {
         await pttGate.press();
     };
     const release = () => {
-        pttGate.held = false;
+        pttGate.release();
         if (lease !== null || tx.sending)
             end("");
     };
@@ -3341,6 +3341,7 @@ function installTxControls(connection) {
             stopCall("Automatic call stopped: an FT8 band scan is running");
             return;
         }
+        pttGate.release(); // a PTT press still opening the microphone must not send too
         pttGate.held = true;
         tx.startReplay(recorded); // played only once the lease is granted (tx.sending)
         txRequestId = connection.send("tx_request", { antenna_confirmed: true });
