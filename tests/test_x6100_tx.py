@@ -355,6 +355,46 @@ def test_rotating_checks_detect_a_change_within_three_polls(station: Harness, fi
     assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
 
 
+_ALC_QUERY = build_frame(RADIO, CTRL, 0x15, data=b"\x13")
+
+
+def _inject(station: Harness, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    radio = station.port.radio
+    if fault == "split":
+        radio.split = True
+    elif fault == "frequency":
+        radio.frequency_hz = 7_300_000
+    elif fault == "data_mode":
+        radio.data_mode = False
+    else:  # the radio stops answering ALC
+        handle = radio.handle
+
+        def no_alc(message: bytes) -> bytes:
+            return b"" if message == _ALC_QUERY else handle(message)
+
+        monkeypatch.setattr(radio, "handle", no_alc)
+
+
+@pytest.mark.parametrize("polls_before", [0, 1, 2])
+@pytest.mark.parametrize("fault", ["split", "frequency", "data_mode", "alc"])
+def test_each_rotating_check_catches_a_fault_in_any_phase(
+    station: Harness, monkeypatch: pytest.MonkeyPatch, fault: str, polls_before: int
+) -> None:
+    # Worst-phase latency: whichever rotation phase the fault lands in, it is
+    # caught within three polls (codex review, job 3095 thread 40).
+    station.start_tx()
+    for _ in range(polls_before):
+        _poll(station)
+        assert station.port.radio.civ_keyed
+    _inject(station, monkeypatch, fault)
+    for _ in range(3):
+        _poll(station)
+        if not station.port.radio.civ_keyed:
+            break
+    assert not station.port.radio.civ_keyed
+    assert station.tx_events("tx_end")[-1]["reason"] == "tx_interlock"
+
+
 def test_keyed_poll_reads_tx_and_swr_every_time_within_four_queries(
     station: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
