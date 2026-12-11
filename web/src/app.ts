@@ -116,6 +116,7 @@ import {
   rfGainStep,
   typingTarget,
 } from "./keys.js";
+import { createPttGate } from "./ptt-gate.js";
 import { SpikeRemover } from "./spike.js";
 
 const PROTOCOL_VERSION = 1;
@@ -3406,8 +3407,6 @@ function installTxControls(connection: Connection): void {
     errorBox.show("Transmit: browser without WebCodecs (AudioEncoder) or without a microphone");
     return;
   }
-  let confirmed = X6100_SIM_TX; // hardware confirmation is irrelevant to the simulator
-  let held = false;
   let lease: string | null = null;
   let renew: number | undefined;
   // The id of our last tx_request: its refusal, whatever the code, ends the
@@ -3452,51 +3451,37 @@ function installTxControls(connection: Connection): void {
       : (el<HTMLElement>("frequency").textContent ?? "");
     return `${where}, ${el<HTMLElement>("power").textContent ?? ""}`;
   };
-  // Once per page session for PTT (D46).
-  const confirmAntenna = (then: string): boolean => {
-    if (confirmed) return true;
-    confirmed = window.confirm(`You are transmitting ON THE ANTENNA: ${onAir()}. Continue? ${then}`);
-    return confirmed;
-  };
   const prepareMic = async (): Promise<void> => {
     const raw = bitrate.value === "raw";
     await tx.prepare(raw ? "raw" : "opus", raw ? 0 : Number(bitrate.value));
   };
+  // Once per page session for PTT (D46); the flow lives in ptt-gate.ts.
+  const pttGate = createPttGate({
+    flags: { x6100Receive: X6100_RECEIVE, x6100SimTx: X6100_SIM_TX },
+    confirm: (message) => window.confirm(message),
+    onAir,
+    prepareMic,
+    send: (payload) => {
+      txRequestId = connection.send("tx_request", payload);
+    },
+    showError: (message) => errorBox.show(message),
+    audioReady: () => tx.ready,
+  });
   const press = async (): Promise<void> => {
-    if (X6100_RECEIVE && !X6100_SIM_TX) return;
+    if (pttGate.blocked()) return;
     if (scanGate.running()) {
-      held = false;
+      pttGate.held = false;
       scanGate.stopForTx("PTT");
       return;
     }
     if (calling) stopCall(""); // PTT takes over from an automatic call
-    if (!confirmed) {
-      // The dialog blocks the page, so a release during it may go unseen: the
-      // confirmation only unlocks PTT, and transmitting needs a fresh press.
-      confirmAntenna("(Then press and hold PTT again.)");
-      held = false;
-      return;
-    }
-    held = true;
-    try {
-      await prepareMic();
-    } catch {
-      held = false;
-      errorBox.show("Microphone could not be opened");
-      return;
-    }
-    if (!held) return; // released while the microphone was opening
-    txRequestId = connection.send("tx_request", X6100_SIM_TX
-      ? { audio_ready: tx.ready }
-      : X6100_RECEIVE
-          ? { audio_ready: tx.ready, antenna_confirmed: true } // hardware X6100: audio and the load or antenna dialog
-          : { antenna_confirmed: true });
+    await pttGate.press();
   };
   const release = (): void => {
-    held = false;
+    pttGate.held = false;
     if (lease !== null || tx.sending) end("");
   };
-  txGate.busy = () => calling || held || lease !== null || tx.sending;
+  txGate.busy = () => calling || pttGate.held || lease !== null || tx.sending;
 
   // Recorder and automatic call (owner's decisions 2026-11-09): the recording
   // (at most 15 s) lives in this page only. A call is an ordinary transmission
@@ -3541,7 +3526,7 @@ function installTxControls(connection: Connection): void {
     calling = false;
     window.clearTimeout(callTimer);
     tx.stopReplay();
-    if (lease !== null || tx.sending || held) release();
+    if (lease !== null || tx.sending || pttGate.held) release();
     if (why !== "") errorBox.show(why);
     show();
   };
@@ -3551,7 +3536,7 @@ function installTxControls(connection: Connection): void {
       stopCall("Automatic call stopped: an FT8 band scan is running");
       return;
     }
-    held = true;
+    pttGate.held = true;
     tx.startReplay(recorded); // played only once the lease is granted (tx.sending)
     txRequestId = connection.send("tx_request", { antenna_confirmed: true });
   };
@@ -3594,7 +3579,7 @@ function installTxControls(connection: Connection): void {
         `${intervalS()} s, until you press Stop — or 2 minutes without you touching the page. Start?`,
     );
     if (!approved) return;
-    confirmed = true; // also covers the per-session antenna confirmation
+    pttGate.confirmed = true; // also covers the per-session antenna confirmation
     calling = true;
     lastActivity = performance.now();
     show();
@@ -3608,7 +3593,7 @@ function installTxControls(connection: Connection): void {
   });
   connection.onText = (message) => {
     if (typeof message.lease === "string" && typeof message.lease_timeout_s === "number") {
-      if (!held) {
+      if (!pttGate.held) {
         lease = message.lease;
         end(""); // released before the answer came: give the lease back at once
         return;
@@ -3657,7 +3642,7 @@ function installTxControls(connection: Connection): void {
     if (!hotkey.includes(e.code)) return;
     e.preventDefault();
     down.add(e.code);
-    if (!e.repeat && !held && hotkey.every((k) => down.has(k))) void press();
+    if (!e.repeat && !pttGate.held && hotkey.every((k) => down.has(k))) void press();
   });
   window.addEventListener("keyup", (e) => {
     if (!hotkey.includes(e.code)) return;

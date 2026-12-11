@@ -23,6 +23,8 @@ section 11:
 - `safety.x6100_swr_limit_level` sets the raw SWR level that counts as high,
   from 48 (1.5:1) to 120 (3.0:1, the default), on the firmware note's scale.
 - `docs/x6100.md` records the first dummy-load bench results on a real X6100.
+- The browser PTT confirmation flow moved into `web/src/ptt-gate.ts` with unit tests;
+  behavior is unchanged and hardware X6100 PTT stays disabled in the browser.
 
 ### Safety
 
